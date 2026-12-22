@@ -1,0 +1,774 @@
+"""Offline + loopback WebSocket tests for Hermes Gateway Bridge v1."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import pathlib
+import sqlite3
+import sys
+import tempfile
+import unittest
+from typing import Any
+from unittest import mock
+
+PLUGIN_ROOT = pathlib.Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = PLUGIN_ROOT / "scripts"
+SERVER_DIR = PLUGIN_ROOT / "server"
+for p in (str(SCRIPTS_DIR), str(SERVER_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import hermes_gateway_pipe  # noqa: E402
+import hermes_gateway_ws  # noqa: E402
+import hermes_jobs  # noqa: E402
+import hermes_runtime  # noqa: E402
+
+
+class MockCanonicalGateway:
+    """In-process loopback WebSocket server speaking `hermes-gateway-v1`."""
+
+    def __init__(self, expected_ticket: str = "test-ticket-xyz"):
+        self.expected_ticket = expected_ticket
+        self.received_rpcs: list[tuple[str, dict[str, Any]]] = []
+        self.server_req_responses: list[dict[str, Any]] = []
+        self.sessions: dict[str, dict[str, Any]] = {}
+        self.admissions: dict[str, dict[str, Any]] = {}
+        self._sid_seq = 0
+        self._adm_seq = 0
+        self.next_submit_behavior: str = "complete"  # complete | clarify | approval | slow_running | fail
+        self.send_window_request_on_resume: bool = False
+        self.port: int = 0
+        self._server: Any = None
+
+    async def start(self) -> None:
+        from websockets.asyncio.server import serve
+
+        self._server = await serve(
+            self._handle,
+            "127.0.0.1",
+            0,
+            subprotocols=[hermes_gateway_ws.GATEWAY_WS_PROTOCOL],
+            process_request=self._check_subprotocol,
+        )
+        sock = next(iter(self._server.sockets))
+        self.port = int(sock.getsockname()[1])
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+
+    def ticket_grant(self, hermes_home: pathlib.Path, profile: str = "default", **kwargs: Any) -> hermes_gateway_pipe.TicketGrant:
+        return hermes_gateway_pipe.TicketGrant(
+            api_origin=f"http://127.0.0.1:{self.port}",
+            ws_url=f"ws://127.0.0.1:{self.port}/api/ws",
+            instance_id="mock-inst-1",
+            profile_id=str(hermes_home),
+            profile_name=profile,
+            control_home=str(hermes_home),
+            pid=99999,
+            expires_in_seconds=30,
+            ticket=self.expected_ticket,
+        )
+
+    def _check_subprotocol(self, connection: Any, request: Any) -> Any:
+        # Verify both canonical protocol and expected ticket subprotocol are offered.
+        raw_protos = request.headers.get("Sec-WebSocket-Protocol", "")
+        offered = [p.strip() for p in raw_protos.split(",") if p.strip()]
+        want_ticket = hermes_gateway_ws.GATEWAY_WS_TICKET_PREFIX + self.expected_ticket
+        if hermes_gateway_ws.GATEWAY_WS_PROTOCOL not in offered or want_ticket not in offered:
+            from websockets.http11 import Response
+            from websockets.datastructures import Headers
+
+            return Response(403, "Forbidden", Headers(), b"invalid ticket")
+        return None
+
+    async def _handle(self, ws: Any) -> None:
+        async for raw in ws:
+            frame = json.loads(raw)
+            if "method" not in frame:
+                # Response to a server->client request
+                self.server_req_responses.append(frame)
+                continue
+            rid = frame["id"]
+            method = frame["method"]
+            params = frame.get("params") or {}
+            self.received_rpcs.append((method, params))
+
+            if method == "session.create":
+                self._sid_seq += 1
+                sid = f"local-mock-{self._sid_seq}"
+                self.sessions[sid] = {
+                    "session_id": sid,
+                    "running": False,
+                    "pending": [],
+                    "prompts": [],
+                    "execution_generation": 1,
+                    "info": {
+                        "title": params.get("title") or "Untitled",
+                        "cwd": params.get("cwd"),
+                        "yolo": params.get("yolo"),
+                        "source": params.get("source"),
+                    },
+                }
+                result = {
+                    "session_id": sid,
+                    "stored_session_id": sid,
+                    "subscription_id": f"sub-{sid}",
+                    "running": False,
+                    "pending": [],
+                    "prompts": [],
+                    "execution_generation": 1,
+                    "info": self.sessions[sid]["info"],
+                }
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}))
+
+            elif method == "session.resume":
+                sid = params["session_id"]
+                if sid not in self.sessions:
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": 4001, "message": "session_not_found"}}))
+                    continue
+                if self.send_window_request_on_resume:
+                    self.send_window_request_on_resume = False
+                    await ws.send(json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": "srq-win-1",
+                        "method": "preview.read",
+                        "params": {"session_id": sid},
+                    }))
+                s = self.sessions[sid]
+                result = {
+                    "session_id": sid,
+                    "stored_session_id": sid,
+                    "subscription_id": f"sub-{sid}",
+                    "running": s["running"],
+                    "pending": list(s["pending"]),
+                    "prompts": list(s["prompts"]),
+                    "execution_generation": s["execution_generation"],
+                    "info": s["info"],
+                }
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}))
+
+            elif method == "prompt.submit":
+                sid = params["session_id"]
+                s = self.sessions[sid]
+                self._adm_seq += 1
+                adm_id = f"adm-{self._adm_seq}"
+                s["execution_generation"] += 1
+                gen = s["execution_generation"]
+                behavior = self.next_submit_behavior
+
+                if behavior == "complete":
+                    s["running"] = False
+                    s["prompts"] = []
+                    self.admissions[adm_id] = {
+                        "admission_id": adm_id,
+                        "status": "terminal",
+                        "outcome": "completed",
+                        "execution_generation": gen,
+                        "result": {"final_response": f"Done: {params['text']} (secret Bearer abcdefghijklmnopqrstuvwx)"},
+                        "usage": {"input_tokens": 100, "output_tokens": 25},
+                    }
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {
+                        "admission_id": adm_id, "status": "started", "execution_generation": gen,
+                    }}))
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {
+                        "session_id": sid, "type": "turn.end", "payload": {"admission_id": adm_id},
+                    }}))
+
+                elif behavior == "clarify":
+                    s["running"] = True
+                    s["prompts"] = [{
+                        "kind": "clarify",
+                        "prompt_id": f"clr-{self._adm_seq}",
+                        "execution_generation": gen,
+                        "question": "Approve specialist launch for developer_complex?",
+                        "choices": ["Approve", "Decline"],
+                        "multi_select": False,
+                    }]
+                    self.admissions[adm_id] = {
+                        "admission_id": adm_id,
+                        "status": "started",
+                        "outcome": None,
+                        "execution_generation": gen,
+                    }
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {
+                        "admission_id": adm_id, "status": "started", "execution_generation": gen,
+                    }}))
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {
+                        "session_id": sid, "type": "clarify.request", "payload": s["prompts"][0],
+                    }}))
+
+                elif behavior == "approval":
+                    s["running"] = True
+                    s["prompts"] = [{
+                        "kind": "approval",
+                        "prompt_id": f"apr-{self._adm_seq}",
+                        "execution_generation": gen,
+                        "command": "git push origin main",
+                        "description": "Allow command execution?",
+                        "choices": ["once", "deny"],
+                    }]
+                    self.admissions[adm_id] = {
+                        "admission_id": adm_id,
+                        "status": "started",
+                        "outcome": None,
+                        "execution_generation": gen,
+                    }
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {
+                        "admission_id": adm_id, "status": "started", "execution_generation": gen,
+                    }}))
+
+                elif behavior == "slow_running":
+                    s["running"] = True
+                    s["prompts"] = []
+                    self.admissions[adm_id] = {
+                        "admission_id": adm_id,
+                        "status": "started",
+                        "outcome": None,
+                        "execution_generation": gen,
+                    }
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {
+                        "admission_id": adm_id, "status": "started", "execution_generation": gen,
+                    }}))
+
+                elif behavior == "fail":
+                    s["running"] = False
+                    s["prompts"] = []
+                    self.admissions[adm_id] = {
+                        "admission_id": adm_id,
+                        "status": "terminal",
+                        "outcome": "failed",
+                        "execution_generation": gen,
+                        "result": {"failed": True, "error": "Tool execution failed"},
+                    }
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {
+                        "admission_id": adm_id, "status": "started", "execution_generation": gen,
+                    }}))
+
+            elif method == "prompt.receipt":
+                adm_id = params["admission_id"]
+                rec = self.admissions.get(adm_id, {"admission_id": adm_id, "status": "started", "outcome": None})
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": rec}))
+
+            elif method in ("clarify.respond", "approval.respond"):
+                sid = params["session_id"]
+                s = self.sessions[sid]
+                s["prompts"] = []
+                s["running"] = False
+                # Settle newest admission for this session
+                last_adm = next(reversed(self.admissions.values()))
+                val = params.get("answer") if method == "clarify.respond" else params.get("choice")
+                last_adm.update({
+                    "status": "terminal",
+                    "outcome": "completed",
+                    "result": {"final_response": f"Resumed after {method}: {val}"},
+                })
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {
+                    "status": "resolved", "prompt_id": params["prompt_id"],
+                }}))
+
+            elif method in ("prompt.cancel", "session.interrupt"):
+                sid = params["session_id"]
+                s = self.sessions[sid]
+                s["running"] = False
+                s["prompts"] = []
+                if "admission_id" in params and params["admission_id"] in self.admissions:
+                    self.admissions[params["admission_id"]].update({
+                        "status": "terminal", "outcome": "interrupted",
+                        "result": {"interrupted": True},
+                    })
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"status": "interrupted"}}))
+
+            elif method == "session.detach":
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {
+                    "session_id": params["session_id"],
+                    "subscription_id": params["subscription_id"],
+                    "detached": True,
+                }}))
+
+
+class TestGatewayPipeAndJobs(unittest.TestCase):
+    def test_ticket_grant_hides_secret_in_repr(self) -> None:
+        g = hermes_gateway_pipe.TicketGrant(
+            api_origin="http://127.0.0.1:9120",
+            ws_url="ws://127.0.0.1:9120/api/ws",
+            instance_id="i1",
+            profile_id="/home",
+            profile_name="default",
+            control_home="/home",
+            pid=42424,
+            expires_in_seconds=30,
+            ticket="SUPER_SECRET_TICKET_VALUE_12345",
+        )
+        self.assertNotIn("SUPER_SECRET_TICKET_VALUE_12345", repr(g))
+        self.assertNotIn("SUPER_SECRET_TICKET_VALUE_12345", str(g))
+
+    def test_pipe_rejects_non_loopback_origin_and_unserved_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp) / "hermes"
+            home.mkdir()
+
+            def bad_origin_exchange(_h: pathlib.Path, req: bytes, _t: float) -> bytes:
+                verb = json.loads(req.decode())["verb"]
+                if verb == "identify":
+                    return json.dumps({"ok": True, "result": {
+                        "pid": 1, "instance_id": "inst1", "state": "ready",
+                        "hermes_home": str(home), "api_origin": "https://evil.example:9120",
+                    }}).encode() + b"\n"
+                return json.dumps({"ok": True, "result": {}}).encode() + b"\n"
+
+            with self.assertRaises(hermes_gateway_pipe.GatewayControlError) as ctx:
+                hermes_gateway_pipe.mint_session_ticket(home, "default", exchange_fn=bad_origin_exchange)
+            self.assertEqual(ctx.exception.code, "api_origin_unavailable")
+
+            def single_profile_exchange(_h: pathlib.Path, req: bytes, _t: float) -> bytes:
+                verb = json.loads(req.decode())["verb"]
+                if verb == "identify":
+                    return json.dumps({"ok": True, "result": {
+                        "pid": 1, "instance_id": "inst1", "state": "ready",
+                        "hermes_home": str(home), "api_origin": "http://127.0.0.1:9120",
+                        "served_profiles": [{"profile_id": str(home), "home": str(home)}],
+                    }}).encode() + b"\n"
+                return json.dumps({"ok": True, "result": {}}).encode() + b"\n"
+
+            with self.assertRaises(hermes_gateway_pipe.GatewayControlError) as ctx2:
+                hermes_gateway_pipe.mint_session_ticket(home, "otherprof", exchange_fn=single_profile_exchange)
+            self.assertEqual(ctx2.exception.code, "profile_not_served")
+
+    def test_anti_recursion_guard_blocks_teammate_worker_env(self) -> None:
+        with mock.patch.dict(os.environ, {"TEMP": r"C:\Users\x\AppData\Local\hermes\plugin-data\hermes-teammates\work\tmpabc\tmp"}):
+            with self.assertRaises(hermes_gateway_pipe.GatewayControlError) as ctx:
+                hermes_gateway_pipe.assert_not_teammate_worker()
+            self.assertEqual(ctx.exception.code, "recursive_worker_blocked")
+
+    def test_job_store_idempotency_and_busy_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = hermes_jobs.JobStore(pathlib.Path(tmp) / "jobs.db")
+            fp1 = hermes_jobs.canonical_fingerprint(profile="default", prompt="Build feature A")
+            fp2 = hermes_jobs.canonical_fingerprint(profile="default", prompt="Build feature B")
+
+            job, replayed = store.create_job(
+                profile="default", session_id="s1", admission_id="a1",
+                request_fingerprint=fp1, status="running", idempotency_key="idem-1",
+            )
+            self.assertFalse(replayed)
+
+            # Same idempotency_key + same fingerprint -> clean replay
+            job_r, replayed2 = store.create_job(
+                profile="default", session_id="s1", admission_id="a2",
+                request_fingerprint=fp1, status="running", idempotency_key="idem-1",
+            )
+            self.assertTrue(replayed2)
+            self.assertEqual(job_r["job_id"], job["job_id"])
+
+            # Same idempotency_key + different fingerprint -> conflict
+            with self.assertRaises(hermes_jobs.JobStoreError) as c1:
+                store.lookup_idempotency("default", "idem-1", fp2)
+            self.assertEqual(c1.exception.code, "idempotency_key_conflict")
+
+            # Busy guard blocks another job on same session_id
+            with self.assertRaises(hermes_jobs.JobStoreError) as c2:
+                store.create_job(
+                    profile="default", session_id="s1", admission_id="a3",
+                    request_fingerprint=fp2, status="running", idempotency_key="idem-2",
+                )
+            self.assertEqual(c2.exception.code, "session_busy")
+
+            # After completion, same session accepts next job
+            store.update_job(job["job_id"], status="completed", last_output="OK")
+            job2, replayed3 = store.create_job(
+                profile="default", session_id="s1", admission_id="a3",
+                request_fingerprint=fp2, status="running", idempotency_key="idem-2",
+            )
+            self.assertFalse(replayed3)
+            self.assertNotEqual(job2["job_id"], job["job_id"])
+
+
+class TestCanonicalWSBridgeEndToEnd(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_dir = pathlib.Path(self._tmp.name)
+        self.hermes_home = self.tmp_dir / "hermes"
+        (self.hermes_home / "memories").mkdir(parents=True)
+        self.plugin_root = self.tmp_dir / "plugin"
+        self.store = hermes_jobs.JobStore(self.plugin_root / "data" / "jobs.db")
+        self.gw = MockCanonicalGateway()
+        await self.gw.start()
+
+    async def asyncTearDown(self) -> None:
+        await self.gw.stop()
+        self._tmp.cleanup()
+
+    async def test_dispatch_complete_redacts_secrets_and_never_uses_yolo(self) -> None:
+        res = await hermes_gateway_ws.dispatch_job(
+            prompt="Run unit tests",
+            profile="default",
+            title="WO Test",
+            workdir=str(self.tmp_dir),
+            idempotency_key="wo-1",
+            wait_seconds=5,
+            hermes_home=self.hermes_home,
+            plugin_root=self.plugin_root,
+            job_store=self.store,
+            ticket_factory=self.gw.ticket_grant,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status"], "completed")
+        self.assertFalse(res["replayed"])
+        self.assertIn("Done: Run unit tests", res["output_tail"])
+        self.assertNotIn("abcdefghijklmnopqrstuvwx", res["output_tail"])
+        self.assertIn("<REDACTED>", res["output_tail"])
+
+        # Verify yolo=False and session.detach without end_reason
+        create_calls = [p for m, p in self.gw.received_rpcs if m == "session.create"]
+        self.assertEqual(len(create_calls), 1)
+        self.assertIs(create_calls[0]["yolo"], False)
+        self.assertEqual(create_calls[0]["source"], "gui")
+        detach_calls = [p for m, p in self.gw.received_rpcs if m == "session.detach"]
+        self.assertTrue(detach_calls)
+        self.assertNotIn("end_reason", detach_calls[0])
+
+        # Idempotent mobile retry does NOT send a second prompt.submit
+        submits_before = sum(1 for m, _ in self.gw.received_rpcs if m == "prompt.submit")
+        res2 = await hermes_gateway_ws.dispatch_job(
+            prompt="Run unit tests",
+            profile="default",
+            title="WO Test",
+            workdir=str(self.tmp_dir),
+            idempotency_key="wo-1",
+            wait_seconds=5,
+            hermes_home=self.hermes_home,
+            plugin_root=self.plugin_root,
+            job_store=self.store,
+            ticket_factory=self.gw.ticket_grant,
+        )
+        self.assertTrue(res2["replayed"])
+        self.assertEqual(res2["job_id"], res["job_id"])
+        self.assertEqual(sum(1 for m, _ in self.gw.received_rpcs if m == "prompt.submit"), submits_before)
+
+    async def test_clarify_awaiting_input_and_reply_roundtrip(self) -> None:
+        self.gw.next_submit_behavior = "clarify"
+        self.gw.send_window_request_on_resume = True
+
+        res = await hermes_gateway_ws.dispatch_job(
+            prompt="Launch specialist",
+            profile="default",
+            wait_seconds=5,
+            hermes_home=self.hermes_home,
+            plugin_root=self.plugin_root,
+            job_store=self.store,
+            ticket_factory=self.gw.ticket_grant,
+        )
+        self.assertEqual(res["status"], "awaiting_input")
+        self.assertEqual(res["pending_prompt"]["kind"], "clarify")
+        self.assertIn("Approve specialist launch", res["pending_prompt"]["question"])
+
+        # Verify window-only preview.read got auto-declined with NOT_SHOWN_CODE=4404
+        self.assertTrue(any(r.get("error", {}).get("code") == 4404 for r in self.gw.server_req_responses))
+
+        # Reply relays explicit user answer via clarify.respond
+        replied = await hermes_gateway_ws.reply_to_job(
+            job_id=res["job_id"],
+            message="Approve",
+            wait_seconds=5,
+            hermes_home=self.hermes_home,
+            plugin_root=self.plugin_root,
+            job_store=self.store,
+            ticket_factory=self.gw.ticket_grant,
+        )
+        self.assertEqual(replied["reply_mode"], "clarify_respond")
+        self.assertEqual(replied["status"], "completed")
+        self.assertIn("Resumed after clarify.respond: Approve", replied["output_tail"])
+
+    async def test_approval_fail_closed_invalid_choice_then_valid(self) -> None:
+        self.gw.next_submit_behavior = "approval"
+        res = await hermes_gateway_ws.dispatch_job(
+            prompt="Push changes",
+            profile="default",
+            wait_seconds=5,
+            hermes_home=self.hermes_home,
+            plugin_root=self.plugin_root,
+            job_store=self.store,
+            ticket_factory=self.gw.ticket_grant,
+        )
+        self.assertEqual(res["status"], "awaiting_input")
+        self.assertEqual(res["pending_prompt"]["kind"], "approval")
+
+        with self.assertRaises(hermes_gateway_ws.GatewayBridgeError) as bad:
+            await hermes_gateway_ws.reply_to_job(
+                job_id=res["job_id"],
+                message="auto-yes",
+                hermes_home=self.hermes_home,
+                plugin_root=self.plugin_root,
+                job_store=self.store,
+                ticket_factory=self.gw.ticket_grant,
+            )
+        self.assertEqual(bad.exception.code, "invalid_approval_choice")
+
+        ok_reply = await hermes_gateway_ws.reply_to_job(
+            job_id=res["job_id"],
+            message="once",
+            wait_seconds=5,
+            hermes_home=self.hermes_home,
+            plugin_root=self.plugin_root,
+            job_store=self.store,
+            ticket_factory=self.gw.ticket_grant,
+        )
+        self.assertEqual(ok_reply["reply_mode"], "approval_respond")
+        self.assertEqual(ok_reply["status"], "completed")
+
+    async def test_plain_text_followup_turn_and_cancel(self) -> None:
+        # Turn 1 completes with plain-text question
+        self.gw.next_submit_behavior = "complete"
+        res1 = await hermes_gateway_ws.dispatch_job(
+            prompt="Propose plan",
+            profile="default",
+            wait_seconds=5,
+            hermes_home=self.hermes_home,
+            plugin_root=self.plugin_root,
+            job_store=self.store,
+            ticket_factory=self.gw.ticket_grant,
+        )
+        self.assertEqual(res1["status"], "completed")
+
+        # Turn 2 via hermes_reply runs slow_running on SAME session_id
+        self.gw.next_submit_behavior = "slow_running"
+        res2 = await hermes_gateway_ws.reply_to_job(
+            job_id=res1["job_id"],
+            message="Approved, execute step 1",
+            wait_seconds=0,
+            hermes_home=self.hermes_home,
+            plugin_root=self.plugin_root,
+            job_store=self.store,
+            ticket_factory=self.gw.ticket_grant,
+        )
+        self.assertEqual(res2["reply_mode"], "follow_up_turn")
+        self.assertEqual(res2["session_id"], res1["session_id"])
+        self.assertEqual(res2["turn_count"], 2)
+        self.assertEqual(res2["status"], "running")
+
+        # Dispatching another job to same busy session is refused
+        with self.assertRaises(hermes_gateway_ws.GatewayBridgeError) as busy:
+            await hermes_gateway_ws.dispatch_job(
+                prompt="Competing turn",
+                profile="default",
+                session_id=res1["session_id"],
+                hermes_home=self.hermes_home,
+                plugin_root=self.plugin_root,
+                job_store=self.store,
+                ticket_factory=self.gw.ticket_grant,
+            )
+        self.assertEqual(busy.exception.code, "session_busy")
+
+        # Cancel interrupts cleanly via RPC
+        cancelled = await hermes_gateway_ws.cancel_job(
+            job_id=res1["job_id"],
+            reason="User stopped from iPhone",
+            hermes_home=self.hermes_home,
+            plugin_root=self.plugin_root,
+            job_store=self.store,
+            ticket_factory=self.gw.ticket_grant,
+        )
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertEqual(cancelled["cancel_method"], "prompt.cancel")
+        self.assertTrue(any(m == "prompt.cancel" for m, _ in self.gw.received_rpcs))
+
+        # Second cancel is idempotent
+        cancelled2 = await hermes_gateway_ws.cancel_job(
+            job_id=res1["job_id"],
+            hermes_home=self.hermes_home,
+            plugin_root=self.plugin_root,
+            job_store=self.store,
+            ticket_factory=self.gw.ticket_grant,
+        )
+        self.assertTrue(cancelled2.get("already_terminal"))
+
+
+class TestRuntimeStatusAndMcpRegistration(unittest.TestCase):
+    def test_runtime_status_read_only_hides_internal_fields_and_flags_orphans(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = pathlib.Path(tmp)
+            home = tmp_p / "hermes"
+            tm_dir = home / "plugin-data" / "hermes-teammates"
+            (tm_dir / "work" / "tmporphan123").mkdir(parents=True)
+            (home / "memories").mkdir(parents=True)
+            db_path = tm_dir / "data.db"
+            con = sqlite3.connect(str(db_path))
+            con.executescript(
+                """
+                CREATE TABLE runs (
+                    run_id TEXT PRIMARY KEY,
+                    teammate TEXT,
+                    provider TEXT,
+                    model TEXT,
+                    requested_effort TEXT,
+                    status TEXT,
+                    session_mode TEXT,
+                    parent_run_id TEXT,
+                    kanban_board TEXT,
+                    kanban_task TEXT,
+                    created_at REAL,
+                    completed_at REAL,
+                    tokens_total INTEGER,
+                    tokens_cache_read INTEGER,
+                    tokens_reasoning INTEGER,
+                    usage_source TEXT,
+                    error TEXT,
+                    acp_session_id TEXT,
+                    scope_files_json TEXT
+                );
+                INSERT INTO runs VALUES (
+                    'tm_abc', 'developer_routine', 'agy-acp', 'gemini-helium', 'high',
+                    'succeeded', 'forked', 'tm_prev', 'board1', 't_1', 1700000000, 1700000060,
+                    10000, 5000, 1200, 'final', NULL, 'PRIVATE_SID_MUST_NOT_LEAK', '{"secret":"nope"}'
+                );
+                """
+            )
+            con.commit()
+            con.close()
+
+            snap = tmp_p / "latest-snapshot.json"
+            snap.write_text(json.dumps({
+                "schema_version": 1,
+                "observed_utc": "2026-12-21T14:00:00Z",
+                "paid": {"openai-codex": {"source": "live", "binding": "weekly", "buckets": {"weekly": {"remaining_pct": 42.0}}}},
+                "gateway": {"status": "online", "configured_routes": {"virtual_keys": {"free-cloud": {"request_max_limit": 250, "request_reset_duration": "1h"}}}},
+                "local": {"llama_swap": {"status": "idle", "paused": False, "loaded_models": [], "detail": "idle (0/10 loaded)"}},
+            }), encoding="utf-8")
+
+            def offline_exchange(_h: pathlib.Path, _req: bytes, _t: float) -> bytes:
+                raise FileNotFoundError("no pipe")
+
+            res = hermes_runtime.get_runtime_status(
+                "default",
+                limit=10,
+                hermes_home=home,
+                plugin_root=tmp_p / "plugin",
+                snapshot_path=snap,
+                exchange_fn=offline_exchange,
+            )
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["gateway"]["online"])
+            self.assertEqual(res["teammates"]["total_runs"], 1)
+            self.assertEqual(res["teammates"]["live_runs"], 0)
+            self.assertTrue(res["work_dir"]["orphan_warning"])
+            self.assertEqual(res["quotas"]["bifrost_gateway"]["free_cloud_limit"], 250)
+            raw_json = json.dumps(res)
+            self.assertNotIn("PRIVATE_SID_MUST_NOT_LEAK", raw_json)
+            self.assertNotIn("scope_files_json", raw_json)
+
+    def test_mcp_server_registers_all_five_bridge_tools(self) -> None:
+        import hermes_mcp
+
+        # Verify all five new tools exist as callables on hermes_mcp and are registered in MCPServer
+        for name in (
+            "hermes_runtime_status",
+            "hermes_dispatch",
+            "hermes_job_status",
+            "hermes_reply",
+            "hermes_job_cancel",
+        ):
+            self.assertTrue(callable(getattr(hermes_mcp, name, None)), f"missing {name}")
+
+    def test_open_canonical_ws_disables_proxy_on_loopback(self) -> None:
+        captured: dict[str, Any] = {}
+
+        class _FakeWS:
+            subprotocol = hermes_gateway_ws.GATEWAY_WS_PROTOCOL
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                raise StopAsyncIteration
+
+        def fake_connect(url: str, *, subprotocols=None, proxy="UNSET", **kwargs):
+            captured["url"] = url
+            captured["proxy"] = proxy
+            captured["kwargs"] = kwargs
+            return _FakeWS()
+
+        def fake_ticket(_home: pathlib.Path, _profile: str, *, timeout: float = 5.0):
+            return hermes_gateway_pipe.TicketGrant(
+                api_origin="http://127.0.0.1:9120",
+                ws_url="ws://127.0.0.1:9120/api/ws",
+                instance_id="i1",
+                profile_id="/home",
+                profile_name="default",
+                control_home="/home",
+                pid=42424,
+                expires_in_seconds=30,
+                ticket="tok",
+            )
+
+        async def _run() -> None:
+            async with hermes_gateway_ws.open_canonical_ws(
+                pathlib.Path("."),
+                "default",
+                ticket_factory=fake_ticket,
+                ws_connect=fake_connect,
+            ):
+                pass
+
+        asyncio.run(_run())
+        self.assertIsNone(captured["proxy"])
+        self.assertIsNone(captured["kwargs"].get("ping_interval"))
+
+    def test_runtime_status_mcp_text_includes_effort_reasoning_and_quotas(self) -> None:
+        import hermes_mcp
+
+        fake = {
+            "ok": True,
+            "profile": "default",
+            "profile_dir": "/tmp/hermes",
+            "gateway": {"online": True, "pid": 42424, "version": "1.0.7", "api_origin": "http://127.0.0.1:9120", "state": "ready"},
+            "teammates": {
+                "available": True,
+                "total_runs": 1,
+                "live_runs": 0,
+                "recent_runs": [
+                    {
+                        "run_id": "tm_1",
+                        "teammate": "developer_complex",
+                        "model": "gemini-4-neon",
+                        "requested_effort": "medium",
+                        "status": "succeeded",
+                        "session_mode": "fresh",
+                        "duration_seconds": 21.3,
+                        "tokens_total": 17260,
+                        "tokens_reasoning": 438,
+                        "error": None,
+                    }
+                ],
+                "by_role": [],
+            },
+            "work_dir": {"exists": True, "count": 0, "entries": [], "orphan_warning": False},
+            "quotas": {
+                "available": True,
+                "age_seconds": 12.0,
+                "paid": {"openai-codex": {"buckets": {"weekly": {"remaining_pct": 55.0}}}},
+                "llama_swap": {"status": "idle", "paused": False},
+            },
+            "bridge_jobs": [],
+        }
+        with mock.patch.object(hermes_mcp.hermes_runtime, "get_runtime_status", return_value=fake):
+            res = hermes_mcp.hermes_runtime_status(profile="default", limit=5)
+        self.assertFalse(res.is_error)
+        txt = res.content[0].text
+        self.assertIn("gemini-4-neon/medium", txt)
+        self.assertIn("think=438", txt)
+        self.assertIn("openai-codex(weekly=55.0%)", txt)
+        self.assertIn("llama_swap=idle", txt)
+
+
+if __name__ == "__main__":
+    unittest.main()

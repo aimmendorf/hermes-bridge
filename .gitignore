@@ -1,0 +1,15 @@
+# Local runtime & environment (machine-specific)
+.venv/
+__pycache__/
+*.py[cod]
+backups/
+data/
+bridge_state.json
+mcp_config.json
+hooks.json
+rules/AGENTS.md
+imported_data/
+dist/
+*.bak
+.DS_Store
+Thumbs.db

@@ -1,0 +1,14 @@
+{
+  "name": "hermes",
+  "displayName": "Hermes Agent",
+  "version": "1.2.0",
+  "repository": "https://github.com/aimmendorf/hermes-bridge",
+  "homepage": "https://github.com/aimmendorf/hermes-bridge",
+  "description": "Cross-platform Antigravity bridge for Hermes Agent (live install or imported backup on Windows/macOS/Linux): SOUL/MEMORY/USER sync, profile switching, state.db FTS5 session recall, skills curation, secret-safe backup import/export, interactive side-pane GUI, and live local Gateway dispatch/monitoring.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Hermes dashboard in the side pane",
+    "Import a Hermes backup archive into Antigravity",
+    "Search my past Hermes sessions in state.db for recent decisions"
+  ]
+}
