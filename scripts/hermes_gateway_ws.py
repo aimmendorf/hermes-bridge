@@ -13,10 +13,12 @@ import inspect
 import json
 import pathlib
 import re
+import sqlite3
 import time
 import uuid
 from contextlib import asynccontextmanager, suppress
-from typing import Any, Callable
+from datetime import datetime, timezone
+from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
 
 import hermes_core
@@ -80,7 +82,7 @@ def _sanitize_prompt_entry(prompt: dict[str, Any], *, fallback_gen: int | None =
             "via_server_request": True,
         }
 
-    return {
+    out: dict[str, Any] = {
         "kind": kind,
         "prompt_id": str(prompt.get("prompt_id") or ""),
         "execution_generation": prompt.get("execution_generation") if prompt.get("execution_generation") is not None else fallback_gen,
@@ -90,6 +92,41 @@ def _sanitize_prompt_entry(prompt: dict[str, Any], *, fallback_gen: int | None =
         "choices": [str(c) for c in (prompt.get("choices") or [])] if isinstance(prompt.get("choices"), list) else [],
         "multi_select": bool(prompt.get("multi_select")) if prompt.get("multi_select") is not None else None,
     }
+    # Preserve Hermes v1.1.0 rich approval/prompt metadata (redacted, secret-free).
+    if isinstance(prompt.get("approval_kind"), str) and prompt["approval_kind"]:
+        out["approval_kind"] = prompt["approval_kind"]
+    if isinstance(prompt.get("why"), str) and prompt["why"]:
+        out["why"] = redact_text(prompt["why"])
+    if prompt.get("effect") is not None:
+        eff = prompt["effect"]
+        out["effect"] = redact_text(eff) if isinstance(eff, str) else redact_text(json.dumps(eff, ensure_ascii=False))[:400]
+    if isinstance(prompt.get("runs_on"), str) and prompt["runs_on"]:
+        out["runs_on"] = prompt["runs_on"]
+    if isinstance(prompt.get("timeout_s"), (int, float)):
+        out["timeout_s"] = round(float(prompt["timeout_s"]), 1)
+    if isinstance(prompt.get("remaining_s"), (int, float)):
+        out["remaining_s"] = round(max(0.0, float(prompt["remaining_s"])), 1)
+    elif isinstance(prompt.get("deadline_at"), (int, float)):
+        out["remaining_s"] = round(max(0.0, float(prompt["deadline_at"]) - time.time()), 1)
+    if isinstance(prompt.get("edit"), dict):
+        edit_info = {
+            k: redact_text(str(v))[:240]
+            for k, v in prompt["edit"].items()
+            if k in ("path", "file", "file_path", "operation", "summary") and v is not None
+        }
+        if edit_info:
+            out["edit"] = edit_info
+    if isinstance(prompt.get("jobs"), list) and prompt["jobs"]:
+        out["jobs"] = [
+            {
+                "index": j.get("index"),
+                "name": redact_text(str(j.get("name") or ""))[:120],
+                "summary": redact_text(str(j.get("summary") or ""))[:200],
+            }
+            for j in prompt["jobs"][:20]
+            if isinstance(j, dict)
+        ]
+    return out
 
 
 def _extract_pending_prompt(snapshot: dict[str, Any]) -> dict[str, Any] | None:
@@ -152,9 +189,25 @@ def _map_receipt_state(receipt: dict[str, Any] | None, snapshot: dict[str, Any] 
     return "completed", "", None, None
 
 
+def _parse_msg_timestamp(val: Any) -> float | None:
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str) and val.strip():
+        try:
+            dt = datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
 def _last_assistant_from_state_db(
     profile_dir: pathlib.Path,
     session_id: str,
+    *,
+    min_timestamp: float | None = None,
 ) -> str:
     """Read-only fallback to fetch the newest active assistant reply from `state.db`."""
     try:
@@ -163,14 +216,91 @@ def _last_assistant_from_state_db(
             profile=None,
             hermes_home=profile_dir if (profile_dir / "state.db").is_file() else None,
             limit=20,
+            include_tools=False,
         )
     except Exception:
         return ""
     msgs = data.get("messages") or []
     for m in reversed(msgs):
         if m.get("role") == "assistant" and isinstance(m.get("content"), str) and m["content"].strip():
+            if min_timestamp is not None:
+                ts = _parse_msg_timestamp(m.get("timestamp"))
+                if ts is not None and ts < min_timestamp:
+                    return ""
             return redact_text(m["content"])
     return ""
+
+
+def _active_teammate_runs(profile_dir: pathlib.Path, limit: int = 5) -> list[dict[str, Any]]:
+    """Read-only peek at currently running `hermes-teammates` workers for live progress visibility."""
+    db_path = profile_dir / "plugin-data" / "hermes-teammates" / "data.db"
+    if not db_path.is_file():
+        return []
+    try:
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+        conn.row_factory = sqlite3.Row
+    except Exception:
+        return []
+    try:
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
+        has_effort = "requested_effort" in cols
+        effort_sql = "requested_effort" if has_effort else "NULL AS requested_effort"
+        rows = conn.execute(
+            f"SELECT run_id, teammate, model, {effort_sql}, kanban_board, kanban_task, created_at "
+            "FROM runs WHERE status='running' ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        now = time.time()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            created = r["created_at"]
+            dur = round(max(0.0, now - float(created)), 1) if isinstance(created, (int, float)) else None
+            out.append(
+                {
+                    "run_id": r["run_id"],
+                    "teammate": r["teammate"],
+                    "model": r["model"],
+                    "requested_effort": r["requested_effort"],
+                    "kanban_board": r["kanban_board"],
+                    "kanban_task": r["kanban_task"],
+                    "duration_seconds": dur,
+                }
+            )
+        return out
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
+def _clip_tail_clean(raw: str, max_chars: int) -> tuple[str, bool]:
+    """Clip output tail on a line/word boundary with a clear truncation marker."""
+    if len(raw) <= max_chars:
+        return raw, False
+    # Reserve room for marker prefix.
+    omitted_est = len(raw) - max_chars
+    marker = f"...[truncated ~{omitted_est} earlier chars]...\n"
+    budget = max(80, max_chars - len(marker))
+    tail = raw[-budget:]
+    omitted = len(raw) - budget
+    # Advance to the next clean newline within the first quarter of the window if not already aligned.
+    if omitted > 0 and raw[omitted - 1] != "\n":
+        search_span = min(240, len(tail) // 4)
+        nl = tail.find("\n", 0, search_span)
+        if nl != -1 and nl + 1 < len(tail):
+            omitted += nl + 1
+            tail = tail[nl + 1 :]
+        else:
+            ws = tail.find(" ", 0, min(80, search_span))
+            if ws != -1 and ws + 1 < len(tail):
+                omitted += ws + 1
+                tail = tail[ws + 1 :]
+    marker = f"...[truncated {omitted} earlier chars]...\n"
+    clipped_out = marker + tail
+    if len(clipped_out) > max_chars:
+        clipped_out = clipped_out[-max_chars:]
+    return clipped_out, True
 
 
 class CanonicalWSClient:
@@ -325,6 +455,9 @@ async def _safe_detach(client: CanonicalWSClient, session_id: str, subscription_
         await client.rpc("session.detach", session_id=session_id, subscription_id=subscription_id, timeout=3.0)
 
 
+ProgressCallback = Callable[[float, float | None, str], Awaitable[None]]
+
+
 async def _poll_or_wait(
     client: CanonicalWSClient,
     session_id: str,
@@ -332,14 +465,58 @@ async def _poll_or_wait(
     *,
     wait_seconds: float,
     initial_snapshot: dict[str, Any] | None = None,
-) -> tuple[str, str, dict[str, Any] | None, dict[str, Any] | None, str | None, int | None]:
+    progress_callback: ProgressCallback | None = None,
+) -> tuple[str, str, dict[str, Any] | None, dict[str, Any] | None, str | None, int | None, dict[str, Any] | None]:
     """Wait up to `wait_seconds` for `awaiting_input` or terminal settlement.
 
-    Returns `(status, output_text, pending_prompt, usage, error, execution_generation)`.
+    Returns `(status, output_text, pending_prompt, usage, error, execution_generation, last_activity)`.
     """
-    deadline = time.monotonic() + max(0.0, float(wait_seconds))
+    started_mono = time.monotonic()
+    total_wait = max(0.0, float(wait_seconds))
+    deadline = started_mono + total_wait
     snapshot = initial_snapshot
     stream_buf: list[str] = []
+    stream_chars = 0
+    tool_calls = 0
+    last_activity: dict[str, Any] | None = None
+    last_progress_emit = 0.0
+    last_progress_msg = ""
+
+    def _note_activity(event_name: str, *, tool: str | None = None, detail: str | None = None, is_error: bool | None = None) -> None:
+        nonlocal last_activity
+        entry: dict[str, Any] = {
+            "event": event_name,
+            "at": round(time.time(), 3),
+            "tool_calls": tool_calls,
+            "stream_chars": stream_chars,
+        }
+        if tool:
+            entry["tool"] = str(tool)[:120]
+        if detail:
+            entry["detail"] = redact_text(detail)[:200]
+        if is_error is not None:
+            entry["is_error"] = bool(is_error)
+        last_activity = entry
+
+    async def _emit_progress(msg: str, *, force: bool = False) -> None:
+        nonlocal last_progress_emit, last_progress_msg
+        if progress_callback is None or total_wait <= 0:
+            return
+        now_m = time.monotonic()
+        if not force and msg == last_progress_msg and (now_m - last_progress_emit) < 3.0:
+            return
+        last_progress_emit = now_m
+        last_progress_msg = msg
+        elapsed = round(min(total_wait, max(0.0, now_m - started_mono)), 1)
+        with suppress(Exception):
+            await progress_callback(elapsed, total_wait, msg)
+
+    def _finalize_activity() -> dict[str, Any] | None:
+        if last_activity is None:
+            return None
+        out = dict(last_activity)
+        out["age_seconds"] = round(max(0.0, time.time() - float(out["at"])), 1)
+        return out
 
     async def _check_once() -> tuple[str, str, dict[str, Any] | None, dict[str, Any] | None, str | None, int | None]:
         nonlocal snapshot
@@ -365,7 +542,9 @@ async def _poll_or_wait(
 
     status, output, pending, usage, error, gen = await _check_once()
     if status in hermes_jobs.TERMINAL_STATUSES or status == "awaiting_input" or time.monotonic() >= deadline:
-        return status, output, pending, usage, error, gen
+        return status, output, pending, usage, error, gen, _finalize_activity()
+
+    await _emit_progress(f"Hermes job {status}...", force=True)
 
     while time.monotonic() < deadline:
         rem = deadline - time.monotonic()
@@ -375,7 +554,14 @@ async def _poll_or_wait(
         except asyncio.TimeoutError:
             status, output, pending, usage, error, gen = await _check_once()
             if status in hermes_jobs.TERMINAL_STATUSES or status == "awaiting_input":
-                return status, output, pending, usage, error, gen
+                await _emit_progress(f"Hermes job {status}", force=True)
+                return status, output, pending, usage, error, gen, _finalize_activity()
+            act_desc = (
+                f"{last_activity['event']}" + (f" ({last_activity['tool']})" if last_activity.get("tool") else "")
+                if last_activity
+                else status
+            )
+            await _emit_progress(f"Hermes running: {act_desc}")
             continue
 
         if ev is None:
@@ -388,7 +574,8 @@ async def _poll_or_wait(
                 if pending is None:
                     pending = _sanitize_prompt_entry(frame, fallback_gen=gen)
                     status = "awaiting_input"
-                return status, output, pending, usage, error, gen
+                await _emit_progress(f"Hermes awaiting_input ({pending.get('kind')})", force=True)
+                return status, output, pending, usage, error, gen, _finalize_activity()
             continue
 
         params = ev.get("params") or {}
@@ -397,20 +584,45 @@ async def _poll_or_wait(
         etype = str(params.get("type") or "")
         payload = params.get("payload") if isinstance(params.get("payload"), dict) else {}
         if etype in ("message.delta", "stream.delta") and isinstance(payload.get("delta") or payload.get("text"), str):
-            stream_buf.append(str(payload.get("delta") or payload.get("text")))
+            chunk = str(payload.get("delta") or payload.get("text"))
+            stream_buf.append(chunk)
+            stream_chars += len(chunk)
+            _note_activity("streaming", detail=f"{stream_chars} chars")
+            await _emit_progress(f"Hermes streaming ({stream_chars} chars)")
+        elif etype in ("tool.start", "tool.started"):
+            tool_calls += 1
+            tname = str(payload.get("name") or payload.get("tool") or "tool")
+            tprev = str(payload.get("preview") or "")
+            _note_activity("tool.start", tool=tname, detail=tprev or None)
+            await _emit_progress(f"Hermes tool: {tname}")
+        elif etype in ("tool.complete", "tool.completed", "tool.failed"):
+            tname = str(payload.get("name") or payload.get("tool") or "tool")
+            is_err = bool(payload.get("is_error")) or etype == "tool.failed"
+            _note_activity("tool.complete", tool=tname, is_error=is_err)
+            await _emit_progress(f"Hermes tool done: {tname}" + (" (error)" if is_err else ""))
+        elif etype == "tool.generating":
+            tname = str(payload.get("name") or "tool")
+            _note_activity("tool.generating", tool=tname)
+            await _emit_progress(f"Hermes preparing tool: {tname}")
+        elif etype == "tool.progress":
+            tname = str(payload.get("tool_name") or payload.get("name") or "")
+            delta = str(payload.get("delta") or payload.get("preview") or "")
+            _note_activity("tool.progress", tool=tname or None, detail=delta or None)
+            await _emit_progress(f"Hermes progress: {tname or 'working'}")
         elif etype in ("clarify.request", "approval.request", "turn.end", "turn.completed", "turn.failed", "turn.interrupted", "prompt.settled", "session.idle"):
             status, output, pending, usage, error, gen = await _check_once()
             if status in hermes_jobs.TERMINAL_STATUSES or status == "awaiting_input":
-                return status, output, pending, usage, error, gen
+                await _emit_progress(f"Hermes job {status}", force=True)
+                return status, output, pending, usage, error, gen, _finalize_activity()
 
-    return await _check_once()
+    status, output, pending, usage, error, gen = await _check_once()
+    return status, output, pending, usage, error, gen, _finalize_activity()
 
 
 def _format_job_view(job: dict[str, Any], *, tail_chars: int = 4000, extra: dict[str, Any] | None = None) -> dict[str, Any]:
     bounded_tail = max(200, min(32000, int(tail_chars)))
     raw_out = job.get("last_output") or ""
-    clipped = len(raw_out) > bounded_tail
-    tail = raw_out[-bounded_tail:] if clipped else raw_out
+    tail, clipped = _clip_tail_clean(raw_out, bounded_tail)
     view: dict[str, Any] = {
         "ok": True,
         "job_id": job["job_id"],
@@ -451,6 +663,7 @@ async def dispatch_job(
     job_store: hermes_jobs.JobStore | None = None,
     ticket_factory: Any = None,
     ws_connect: Any = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     """Dispatch a prompt into the running Hermes Gateway without spawning subprocesses or `--yolo`."""
     hermes_gateway_pipe.assert_not_teammate_worker()
@@ -554,16 +767,19 @@ async def dispatch_job(
                 execution_generation=gen,
             )
 
+            last_activity: dict[str, Any] | None = None
             if bounded_wait > 0 and not replayed:
-                status, output, pending, usage, error, latest_gen = await _poll_or_wait(
+                status, output, pending, usage, error, latest_gen, last_activity = await _poll_or_wait(
                     client,
                     actual_sid,
                     admission_id,
                     wait_seconds=bounded_wait,
                     initial_snapshot=snap,
+                    progress_callback=progress_callback,
                 )
+                turn_min_ts = float(job.get("turn_started_at") or job.get("created_at") or 0.0) - 2.0
                 if not output and status in hermes_jobs.TERMINAL_STATUSES:
-                    output = _last_assistant_from_state_db(profile_dir, actual_sid)
+                    output = _last_assistant_from_state_db(profile_dir, actual_sid, min_timestamp=turn_min_ts)
                 job = store.update_job(
                     job["job_id"],
                     status=status,
@@ -574,7 +790,14 @@ async def dispatch_job(
                     usage=usage,
                     error=error,
                 )
-            return _format_job_view(job, extra={"replayed": replayed, "gateway_pid": grant.pid})
+            extra_fields: dict[str, Any] = {"replayed": replayed, "gateway_pid": grant.pid}
+            if last_activity is not None:
+                extra_fields["last_activity"] = last_activity
+            if job.get("status") in hermes_jobs.ACTIVE_STATUSES:
+                active_tm = _active_teammate_runs(profile_dir)
+                if active_tm:
+                    extra_fields["active_teammates"] = active_tm
+            return _format_job_view(job, extra=extra_fields)
         finally:
             if actual_sid and sub_id:
                 await _safe_detach(client, actual_sid, sub_id)
@@ -590,6 +813,7 @@ async def get_job_status(
     job_store: hermes_jobs.JobStore | None = None,
     ticket_factory: Any = None,
     ws_connect: Any = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     """Poll or wait on a dispatched Hermes job, surfacing `awaiting_input` prompts and receipts."""
     store = job_store or hermes_jobs.JobStore(plugin_root=plugin_root)
@@ -611,15 +835,17 @@ async def get_job_status(
         try:
             snap = await client.rpc("session.resume", session_id=job["session_id"], omit_messages=True)
             sub_id = snap.get("subscription_id")
-            status, output, pending, usage, error, latest_gen = await _poll_or_wait(
+            status, output, pending, usage, error, latest_gen, last_activity = await _poll_or_wait(
                 client,
                 job["session_id"],
                 job.get("admission_id"),
                 wait_seconds=bounded_wait,
                 initial_snapshot=snap,
+                progress_callback=progress_callback,
             )
+            turn_min_ts = float(job.get("turn_started_at") or job.get("created_at") or 0.0) - 2.0
             if not output and status in hermes_jobs.TERMINAL_STATUSES:
-                output = _last_assistant_from_state_db(profile_dir, job["session_id"])
+                output = _last_assistant_from_state_db(profile_dir, job["session_id"], min_timestamp=turn_min_ts)
             updated = store.update_job(
                 job_id,
                 status=status,
@@ -627,11 +853,19 @@ async def get_job_status(
                 pending_prompt=pending,
                 clear_pending=(pending is None),
                 last_output=output or None,
+                clear_output=(status in ("queued", "running") and not output),
                 usage=usage,
                 error=error,
                 clear_error=(error is None and status != "failed"),
             )
-            return _format_job_view(updated, tail_chars=tail_chars, extra={"gateway_pid": grant.pid})
+            extra_fields: dict[str, Any] = {"gateway_pid": grant.pid}
+            if last_activity is not None:
+                extra_fields["last_activity"] = last_activity
+            if updated.get("status") in hermes_jobs.ACTIVE_STATUSES:
+                active_tm = _active_teammate_runs(profile_dir)
+                if active_tm:
+                    extra_fields["active_teammates"] = active_tm
+            return _format_job_view(updated, tail_chars=tail_chars, extra=extra_fields)
         finally:
             if sub_id:
                 await _safe_detach(client, job["session_id"], sub_id)
@@ -648,6 +882,7 @@ async def reply_to_job(
     job_store: hermes_jobs.JobStore | None = None,
     ticket_factory: Any = None,
     ws_connect: Any = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     """Relay an explicit user approval, clarify answer, or follow-up turn to the job's session."""
     hermes_gateway_pipe.assert_not_teammate_worker()
@@ -716,6 +951,7 @@ async def reply_to_job(
                     status="running",
                     execution_generation=gen,
                     clear_pending=True,
+                    clear_output=True,
                     clear_error=True,
                 )
             elif snap.get("running") or snap.get("pending"):
@@ -742,20 +978,24 @@ async def reply_to_job(
                     admission_id=admission_id,
                     execution_generation=gen,
                     clear_pending=True,
+                    clear_output=True,
                     clear_error=True,
                     increment_turn=True,
                 )
 
+            last_activity: dict[str, Any] | None = None
             if bounded_wait > 0:
-                status, output, next_pending, usage, error, latest_gen = await _poll_or_wait(
+                status, output, next_pending, usage, error, latest_gen, last_activity = await _poll_or_wait(
                     client,
                     sid,
                     admission_id,
                     wait_seconds=bounded_wait,
                     initial_snapshot=snap,
+                    progress_callback=progress_callback,
                 )
+                turn_min_ts = float(job.get("turn_started_at") or job.get("created_at") or 0.0) - 2.0
                 if not output and status in hermes_jobs.TERMINAL_STATUSES:
-                    output = _last_assistant_from_state_db(profile_dir, sid)
+                    output = _last_assistant_from_state_db(profile_dir, sid, min_timestamp=turn_min_ts)
                 job = store.update_job(
                     job_id,
                     status=status,
@@ -763,10 +1003,18 @@ async def reply_to_job(
                     pending_prompt=next_pending,
                     clear_pending=(next_pending is None),
                     last_output=output or None,
+                    clear_output=(status in ("queued", "running") and not output),
                     usage=usage,
                     error=error,
                 )
-            return _format_job_view(job, tail_chars=tail_chars, extra={"reply_mode": reply_mode, "gateway_pid": grant.pid})
+            extra_fields: dict[str, Any] = {"reply_mode": reply_mode, "gateway_pid": grant.pid}
+            if last_activity is not None:
+                extra_fields["last_activity"] = last_activity
+            if job.get("status") in hermes_jobs.ACTIVE_STATUSES:
+                active_tm = _active_teammate_runs(profile_dir)
+                if active_tm:
+                    extra_fields["active_teammates"] = active_tm
+            return _format_job_view(job, tail_chars=tail_chars, extra=extra_fields)
         finally:
             if sub_id:
                 await _safe_detach(client, job["session_id"], sub_id)

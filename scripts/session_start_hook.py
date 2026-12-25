@@ -1,7 +1,13 @@
-"""Antigravity SessionStart hook: syncs Hermes SOUL/USER/MEMORY into rules/AGENTS.md."""
+"""SessionStart hook for Antigravity, Codex, and Claude Code.
+
+Syncs active Hermes USER.md / MEMORY.md into Antigravity `rules/AGENTS.md`
+(keeping SOUL.md discoverable via MCP) and updates any configured fenced
+Codex (`~/.codex/AGENTS.md`) or Claude Code (`~/.claude/CLAUDE.md`) blocks.
+"""
 
 from __future__ import annotations
 
+import argparse
 import json
 import pathlib
 import sys
@@ -13,8 +19,13 @@ if str(SCRIPT_DIR) not in sys.path:
 import hermes_core  # noqa: E402
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     try:
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument("--claude-code", action="store_true")
+        parser.add_argument("--codex", action="store_true")
+        args, _ = parser.parse_known_args(argv)
+
         # Drain stdin without failing on empty input.
         if not sys.stdin.isatty():
             sys.stdin.read()
@@ -36,7 +47,15 @@ def main() -> int:
                 + "; ".join(warnings)
                 + ". Consider consolidating duplicate entries via hermes_update_memory."
             )
-            payload = {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
+            if args.claude_code:
+                payload = {
+                    "hookSpecificOutput": {
+                        "hookEventName": "SessionStart",
+                        "additionalContext": msg,
+                    }
+                }
+            else:
+                payload = {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
         else:
             payload = {}
 

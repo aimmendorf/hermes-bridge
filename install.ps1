@@ -1,8 +1,10 @@
 <#
 .SYNOPSIS
-  Portable installer for the Hermes Agent Antigravity plugin (Windows PowerShell).
+  Portable installer for the Hermes Bridge plugin (Windows PowerShell).
 .EXAMPLE
   .\install.ps1
+  .\install.ps1 -ClaudeCode
+  .\install.ps1 -All
   .\install.ps1 -ImportPath "$HOME\Downloads\hermes-backup.zip"
 #>
 param(
@@ -11,7 +13,9 @@ param(
   [switch]$NoSessions,
   [ValidateSet("replace", "merge")]
   [string]$Mode = "replace",
-  [switch]$Codex
+  [switch]$Codex,
+  [switch]$ClaudeCode,
+  [switch]$All
 )
 
 $ErrorActionPreference = "Stop"
@@ -100,13 +104,21 @@ print(json.dumps(res['import_record'], indent=2))
   & $PythonBin -c $pyCode $DestFull $ImportPath $incSess $Mode
 }
 
-if ($Codex) {
+if ($Codex -or $All) {
   Write-Host "==> Configuring Codex (~/.codex/config.toml, hooks.json, skills, AGENTS.md)..."
   & $PythonBin (Join-Path $DestFull "scripts\codex_setup.py") --plugin-root $DestFull --python-bin $PythonBin
 }
 
+if ($ClaudeCode -or $All) {
+  Write-Host "==> Configuring Claude Code (~/.claude.json, ~/.claude/settings.json, skills, CLAUDE.md)..."
+  & $PythonBin (Join-Path $DestFull "scripts\claude_setup.py") --plugin-root $DestFull --python-bin $PythonBin
+}
+
 Write-Host ""
 Write-Host "Done! Open Antigravity, enable 'Hermes Agent' in Customizations -> Plugins, and open the Hermes side pane."
-if ($Codex) {
+if ($Codex -or $All) {
   Write-Host "For Codex: run `"$PythonBin`" `"$DestFull\scripts\hermes_web.py`" and open the printed localhost URL."
+}
+if ($ClaudeCode -or $All) {
+  Write-Host "For Claude Code: start a new session to load mcpServers.hermes_hub, SessionStart hook, and ~/.claude/CLAUDE.md."
 }

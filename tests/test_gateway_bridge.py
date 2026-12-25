@@ -234,6 +234,54 @@ class MockCanonicalGateway:
                         "admission_id": adm_id, "status": "started", "execution_generation": gen,
                     }}))
 
+                elif behavior == "tool_stream":
+                    s["running"] = True
+                    s["prompts"] = []
+                    self.admissions[adm_id] = {
+                        "admission_id": adm_id,
+                        "status": "started",
+                        "outcome": None,
+                        "execution_generation": gen,
+                    }
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {
+                        "admission_id": adm_id, "status": "started", "execution_generation": gen,
+                    }}))
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {
+                        "session_id": sid, "type": "tool.start", "payload": {"name": "terminal", "preview": "pytest -q"},
+                    }}))
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {
+                        "session_id": sid, "type": "tool.complete", "payload": {"name": "terminal", "is_error": False},
+                    }}))
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {
+                        "session_id": sid, "type": "tool.start", "payload": {"name": "teammate_assign", "preview": "developer_routine"},
+                    }}))
+
+                elif behavior == "approval_v110":
+                    s["running"] = True
+                    s["prompts"] = [{
+                        "kind": "approval",
+                        "approval_kind": "protected_instruction_file",
+                        "prompt_id": f"apr-v110-{self._adm_seq}",
+                        "execution_generation": gen,
+                        "command": "<write to AGENTS.md>",
+                        "description": "Write to protected agent-instruction file(s): AGENTS.md.",
+                        "why": "Protected file (Bearer secret1234567890abcdef)",
+                        "effect": "Modifies repository instruction file",
+                        "runs_on": "local",
+                        "timeout_s": 300,
+                        "remaining_s": 245.4,
+                        "choices": ["once", "deny"],
+                    }]
+                    self.admissions[adm_id] = {
+                        "admission_id": adm_id,
+                        "status": "started",
+                        "outcome": None,
+                        "execution_generation": gen,
+                    }
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {
+                        "admission_id": adm_id, "status": "started", "execution_generation": gen,
+                    }}))
+
                 elif behavior == "fail":
                     s["running"] = False
                     s["prompts"] = []
@@ -766,8 +814,220 @@ class TestRuntimeStatusAndMcpRegistration(unittest.TestCase):
         txt = res.content[0].text
         self.assertIn("gemini-4-neon/medium", txt)
         self.assertIn("think=438", txt)
-        self.assertIn("openai-codex(weekly=55.0%)", txt)
+        self.assertIn("openai-codex(weekly=55%)", txt)
         self.assertIn("llama_swap=idle", txt)
+
+    def test_clip_tail_clean_preserves_line_boundaries(self) -> None:
+        raw = "\n".join(f"line-{i:03d}: payload text here" for i in range(60))
+        clipped, was_clipped = hermes_gateway_ws._clip_tail_clean(raw, 250)
+        self.assertTrue(was_clipped)
+        self.assertLessEqual(len(clipped), 250)
+        self.assertTrue(clipped.startswith("...[truncated "))
+        second_line = clipped.splitlines()[1]
+        self.assertTrue(second_line.startswith("line-"), f"Mid-line clip detected: {second_line!r}")
+
+    def test_followup_clears_stale_output_and_state_db_min_timestamp(self) -> None:
+        async def _run() -> None:
+            gw = MockCanonicalGateway()
+            await gw.start()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_p = pathlib.Path(tmp)
+                    home = tmp_p / "hermes"
+                    (home / "memories").mkdir(parents=True)
+                    store = hermes_jobs.JobStore(tmp_p / "jobs.db")
+
+                    gw.next_submit_behavior = "complete"
+                    res1 = await hermes_gateway_ws.dispatch_job(
+                        prompt="Turn 1 work",
+                        profile="default",
+                        wait_seconds=5,
+                        hermes_home=home,
+                        plugin_root=tmp_p,
+                        job_store=store,
+                        ticket_factory=gw.ticket_grant,
+                    )
+                    self.assertEqual(res1["status"], "completed")
+                    self.assertIn("Done: Turn 1 work", res1["output_tail"])
+
+                    # Follow-up turn starts running -> MUST clear prior turn's output_tail!
+                    gw.next_submit_behavior = "slow_running"
+                    res2 = await hermes_gateway_ws.reply_to_job(
+                        job_id=res1["job_id"],
+                        message="Turn 2 work",
+                        wait_seconds=0,
+                        hermes_home=home,
+                        plugin_root=tmp_p,
+                        job_store=store,
+                        ticket_factory=gw.ticket_grant,
+                    )
+                    self.assertEqual(res2["status"], "running")
+                    self.assertEqual(res2["output_tail"], "")
+
+                    polled = await hermes_gateway_ws.get_job_status(
+                        job_id=res1["job_id"],
+                        wait_seconds=0,
+                        hermes_home=home,
+                        plugin_root=tmp_p,
+                        job_store=store,
+                        ticket_factory=gw.ticket_grant,
+                    )
+                    self.assertEqual(polled["status"], "running")
+                    self.assertEqual(polled["output_tail"], "")
+
+                    # Verify _last_assistant_from_state_db honors min_timestamp guard
+                    db_path = home / "state.db"
+                    conn = sqlite3.connect(str(db_path))
+                    conn.executescript(
+                        """
+                        CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, model TEXT, title TEXT, cwd TEXT, git_branch TEXT, started_at REAL, last_activity_at REAL, message_count INTEGER, tool_call_count INTEGER, input_tokens INTEGER, output_tokens INTEGER, hidden INTEGER DEFAULT 0);
+                        CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, tool_name TEXT, timestamp REAL, active INTEGER DEFAULT 1);
+                        """
+                    )
+                    conn.execute("INSERT INTO sessions VALUES ('s-old','gui','m','t','/','main',1000,1000,1,0,0,0,0)")
+                    conn.execute("INSERT INTO messages (session_id, role, content, tool_name, timestamp, active) VALUES ('s-old','assistant','Old reply',NULL,1000.0,1)")
+                    conn.commit()
+                    conn.close()
+
+                    self.assertEqual(
+                        hermes_gateway_ws._last_assistant_from_state_db(home, "s-old", min_timestamp=2000.0),
+                        "",
+                    )
+                    self.assertEqual(
+                        hermes_gateway_ws._last_assistant_from_state_db(home, "s-old", min_timestamp=900.0),
+                        "Old reply",
+                    )
+            finally:
+                await gw.stop()
+
+        asyncio.run(_run())
+
+    def test_live_activity_progress_callback_and_v110_approval_fields(self) -> None:
+        async def _run() -> None:
+            gw = MockCanonicalGateway()
+            await gw.start()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_p = pathlib.Path(tmp)
+                    home = tmp_p / "hermes"
+                    (home / "memories").mkdir(parents=True)
+                    # Seed one running teammate in read-only data.db
+                    tm_db = home / "plugin-data" / "hermes-teammates" / "data.db"
+                    tm_db.parent.mkdir(parents=True)
+                    conn = sqlite3.connect(str(tm_db))
+                    conn.execute(
+                        "CREATE TABLE runs (run_id TEXT, teammate TEXT, model TEXT, requested_effort TEXT, status TEXT, kanban_board TEXT, kanban_task TEXT, created_at REAL)"
+                    )
+                    conn.execute(
+                        "INSERT INTO runs VALUES ('tm_live1', 'developer_routine', 'gemini-4-helium', 'high', 'running', 'default', 't_99', ?)",
+                        (1700000000.0,),
+                    )
+                    conn.commit()
+                    conn.close()
+
+                    store = hermes_jobs.JobStore(tmp_p / "jobs.db")
+                    progress_events: list[tuple[float, float | None, str]] = []
+
+                    async def _on_progress(prog: float, total: float | None, msg: str) -> None:
+                        progress_events.append((prog, total, msg))
+
+                    gw.next_submit_behavior = "tool_stream"
+                    res = await hermes_gateway_ws.dispatch_job(
+                        prompt="Run tests and delegate",
+                        profile="default",
+                        wait_seconds=0.4,
+                        hermes_home=home,
+                        plugin_root=tmp_p,
+                        job_store=store,
+                        ticket_factory=gw.ticket_grant,
+                        progress_callback=_on_progress,
+                    )
+                    self.assertEqual(res["status"], "running")
+                    self.assertIsNotNone(res.get("last_activity"))
+                    self.assertEqual(res["last_activity"]["event"], "tool.start")
+                    self.assertEqual(res["last_activity"]["tool"], "teammate_assign")
+                    self.assertEqual(res["last_activity"]["tool_calls"], 2)
+                    self.assertTrue(len(progress_events) >= 2)
+                    self.assertEqual(len(res.get("active_teammates") or []), 1)
+                    self.assertEqual(res["active_teammates"][0]["teammate"], "developer_routine")
+
+                    # Verify Hermes v1.1.0 rich approval fields are preserved and redacted
+                    gw.next_submit_behavior = "approval_v110"
+                    res_apr = await hermes_gateway_ws.dispatch_job(
+                        prompt="Edit AGENTS.md",
+                        profile="default",
+                        wait_seconds=1.0,
+                        hermes_home=home,
+                        plugin_root=tmp_p,
+                        job_store=store,
+                        ticket_factory=gw.ticket_grant,
+                    )
+                    self.assertEqual(res_apr["status"], "awaiting_input")
+                    pp = res_apr["pending_prompt"]
+                    self.assertEqual(pp["approval_kind"], "protected_instruction_file")
+                    self.assertEqual(pp["runs_on"], "local")
+                    self.assertEqual(pp["timeout_s"], 300.0)
+                    self.assertEqual(pp["remaining_s"], 245.4)
+                    self.assertIn("<REDACTED>", pp["why"])
+                    self.assertNotIn("secret1234567890abcdef", pp["why"])
+            finally:
+                await gw.stop()
+
+        asyncio.run(_run())
+
+    def test_enriched_quota_snapshot_cooldown_binding_and_aliases(self) -> None:
+        import hermes_mcp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = pathlib.Path(tmp) / "latest-snapshot.json"
+            snap.write_text(
+                json.dumps(
+                    {
+                        "observed_utc": "2099-01-01T00:00:00Z",
+                        "paid": {
+                            "openai-codex": {
+                                "source": "live",
+                                "binding": "weekly",
+                                "buckets": {
+                                    "5h": {"remaining_pct": 94, "effective_pct": 94, "reset_utc": "2099-01-01T03:00:00Z"},
+                                    "weekly": {"remaining_pct": 62, "effective_pct": 58, "reset_utc": "2099-01-05T00:00:00Z"},
+                                },
+                            },
+                            "anthropic": {
+                                "source": "cooldown",
+                                "binding": None,
+                                "retry_after_utc": "2099-01-01T01:00:00Z",
+                                "buckets": {},
+                            },
+                        },
+                        "gateway": {
+                            "status": "online",
+                            "configured_routes": {
+                                "virtual_keys": {"free-cloud": {"request_max_limit": 250, "request_reset_duration": "1h"}},
+                                "free_aliases": {"free-fast": {}, "free-structured": {}},
+                            },
+                        },
+                        "local": {
+                            "llama_swap": {"status": "idle", "paused": False, "loaded_models": [], "detail": "0/13 loaded"}
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            q = hermes_runtime._inspect_quota_snapshot(snap)
+            self.assertTrue(q["available"])
+            self.assertEqual(q["paid"]["openai-codex"]["binding"], "weekly")
+            self.assertEqual(q["paid"]["openai-codex"]["buckets"]["weekly"]["effective_pct"], 58)
+            self.assertEqual(q["paid"]["anthropic"]["status"], "cooldown")
+            self.assertEqual(q["bifrost_gateway"]["free_aliases"], ["free-fast", "free-structured"])
+
+            lines = hermes_mcp._format_quota_lines(q)
+            self.assertEqual(len(lines), 1)
+            self.assertIn("openai-codex[weekly]", lines[0])
+            self.assertIn("eff 58%", lines[0])
+            self.assertIn("anthropic[cooldown", lines[0])
+            self.assertIn("bifrost=online free-cloud=250/1h aliases=free-fast,free-structured", lines[0])
+            self.assertIn("llama_swap=idle(0/13 loaded)", lines[0])
 
 
 if __name__ == "__main__":

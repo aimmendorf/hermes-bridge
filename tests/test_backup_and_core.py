@@ -227,11 +227,170 @@ class TestHermesPortableBackup(unittest.TestCase):
             with zipfile.ZipFile(out_zip, "r") as zf:
                 names = zf.namelist()
             # Must contain core portable files
-            for req in ("plugin.json", "LICENSE", "install.sh", "install.ps1", "requirements.txt", "server/hermes_mcp.py", "scripts/hermes_backup.py", "ui/app.html"):
+            for req in ("plugin.json", "LICENSE", "install.sh", "install.ps1", "requirements.txt", "server/hermes_mcp.py", "scripts/hermes_backup.py", "scripts/claude_setup.py", "ui/app.html"):
                 self.assertTrue(any(n.endswith("/" + req) for n in names), f"Missing {req} in package")
             # Must NOT contain machine-specific or personal runtime files
             for excl in (".venv/", "backups/", "data/", "jobs.db", "bridge_state.json", "rules/AGENTS.md", ".git/", "__pycache__/", "mcp_config.json", "hooks.json"):
                 self.assertFalse(any(excl in n for n in names), f"Unexpected local file '{excl}' in package")
+
+    def test_get_session_filters_tool_noise_and_respects_budget(self) -> None:
+        import hermes_mcp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = pathlib.Path(tmp)
+            home = tmp_p / "hermes"
+            (home / "memories").mkdir(parents=True)
+            _create_mock_state_db(home / "state.db", "Tool Noise Session", "First user question")
+            conn = sqlite3.connect(str(home / "state.db"))
+            for i in range(15):
+                conn.execute(
+                    "INSERT INTO messages (session_id, role, content, tool_name, timestamp, active) VALUES ('sess-1','tool',?, 'terminal', ?, 1)",
+                    (f'{{"stdout": "tool output {i}"}}', 1700000060 + i),
+                )
+            conn.execute(
+                "INSERT INTO messages (session_id, role, content, tool_name, timestamp, active) VALUES ('sess-1','assistant','   ',NULL,1700000080,1)"
+            )
+            conn.execute(
+                "INSERT INTO messages (session_id, role, content, tool_name, timestamp, active) VALUES ('sess-1','assistant','Final synthesized answer here.',NULL,1700000090,1)"
+            )
+            conn.commit()
+            conn.close()
+
+            filtered = hermes_core.get_session_messages("sess-1", limit=10, hermes_home=home, plugin_root=tmp_p)
+            self.assertFalse(filtered["include_tools"])
+            self.assertEqual(filtered["omitted_tool_count"], 16)
+            self.assertEqual([m["role"] for m in filtered["messages"]], ["user", "assistant"])
+            self.assertEqual(filtered["messages"][-1]["content"], "Final synthesized answer here.")
+
+            raw = hermes_core.get_session_messages("sess-1", limit=5, include_tools=True, hermes_home=home, plugin_root=tmp_p)
+            self.assertTrue(raw["include_tools"])
+            self.assertEqual(len(raw["messages"]), 5)
+
+            from unittest import mock
+
+            with mock.patch.object(hermes_mcp.hermes_core, "get_session_messages", return_value=filtered):
+                res = hermes_mcp.hermes_get_session(session_id="sess-1", limit=10, max_chars=2000)
+            self.assertFalse(res.is_error)
+            txt = res.content[0].text
+            self.assertIn("omitted_tools=16", txt)
+            self.assertIn("First user question", txt)
+            self.assertIn("Final synthesized answer here.", txt)
+
+    def test_inspect_boards_enumerates_named_boards_and_filters(self) -> None:
+        import hermes_mcp
+        from unittest import mock
+
+        def _init_kanban(db_path: pathlib.Path, rows: list[tuple[str, str, str, str]]) -> None:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, body TEXT, assignee TEXT, status TEXT, priority INTEGER, created_by TEXT, created_at REAL)"
+            )
+            for tid, title, status, assignee in rows:
+                conn.execute(
+                    "INSERT INTO tasks VALUES (?, ?, 'body', ?, ?, 1, 'user', 1700000000)",
+                    (tid, title, assignee, status),
+                )
+            conn.commit()
+            conn.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = pathlib.Path(tmp)
+            home = tmp_p / "hermes"
+            (home / "memories").mkdir(parents=True)
+            _init_kanban(home / "kanban.db", [("t_def1", "Default review card", "review", "dev"), ("t_def2", "Old card", "done", "")])
+            named_dir = home / "kanban" / "boards" / "alpha-board"
+            _init_kanban(named_dir / "kanban.db", [("t_a1", "Alpha active task", "in_progress", "coder")])
+            (named_dir / "board.json").write_text(
+                json.dumps({"slug": "alpha-board", "name": "Alpha Board", "default_workdir": "/work/alpha", "archived": False}),
+                encoding="utf-8",
+            )
+
+            all_res = hermes_core.inspect_boards(hermes_home=home, plugin_root=tmp_p)
+            self.assertEqual(all_res["available_boards"], ["default", "alpha-board"])
+            self.assertEqual(len(all_res["boards"]), 2)
+            self.assertEqual(len(all_res["kanban_tasks"]), 3)
+            self.assertEqual({t["board"] for t in all_res["kanban_tasks"]}, {"default", "alpha-board"})
+
+            only_alpha = hermes_core.inspect_boards(board="alpha-board", hermes_home=home, plugin_root=tmp_p)
+            self.assertEqual(len(only_alpha["boards"]), 1)
+            self.assertEqual(only_alpha["boards"][0]["slug"], "alpha-board")
+            self.assertEqual(only_alpha["boards"][0]["status_counts"], {"in_progress": 1})
+            self.assertEqual(len(only_alpha["kanban_tasks"]), 1)
+
+            with mock.patch.object(hermes_mcp.hermes_core, "inspect_boards", return_value=all_res):
+                mcp_res = hermes_mcp.hermes_inspect_boards()
+            self.assertFalse(mcp_res.is_error)
+            txt = mcp_res.content[0].text
+            self.assertIn("Board 'default'", txt)
+            self.assertIn("Board 'alpha-board'", txt)
+            self.assertIn("t_def1 | Default review card", txt)
+            self.assertIn("t_a1 | Alpha active task", txt)
+
+    def test_mcp_tool_annotations_and_readonly_resources(self) -> None:
+        import asyncio
+        import hermes_mcp
+
+        async def _inspect() -> tuple[list[object], list[object]]:
+            tools = await hermes_mcp.mcp.list_tools()
+            resources = await hermes_mcp.mcp.list_resources()
+            return tools, resources
+
+        tools, resources = asyncio.run(_inspect())
+        self.assertEqual(len(tools), 20)
+        by_name = {t.name: t for t in tools}
+        for name, tool in by_name.items():
+            self.assertIsNotNone(tool.annotations, f"Missing ToolAnnotations on {name}")
+        for ro_name in (
+            "hermes_dashboard",
+            "hermes_get_context",
+            "hermes_search_sessions",
+            "hermes_get_session",
+            "hermes_list_skills",
+            "hermes_read_skill",
+            "hermes_inspect_boards",
+            "hermes_inspect_backup",
+            "hermes_runtime_status",
+            "hermes_job_status",
+        ):
+            self.assertTrue(by_name[ro_name].annotations.read_only_hint, f"{ro_name} should be read_only_hint=True")
+        self.assertTrue(by_name["hermes_update_memory"].annotations.destructive_hint)
+        self.assertTrue(by_name["hermes_import_backup"].annotations.destructive_hint)
+        self.assertTrue(by_name["hermes_dispatch"].annotations.open_world_hint)
+        self.assertTrue(by_name["hermes_reply"].annotations.open_world_hint)
+
+        uris = {str(r.uri) for r in resources}
+        for req_uri in (
+            "ui://hermes/app.html",
+            "hermes://context/soul",
+            "hermes://context/memory",
+            "hermes://context/user",
+            "hermes://runtime/status",
+        ):
+            self.assertIn(req_uri, uris)
+
+        # Verify read-only resources render cleanly on an isolated mock store
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = pathlib.Path(tmp)
+            home = tmp_p / "hermes"
+            (home / "memories").mkdir(parents=True)
+            (home / "SOUL.md").write_text("# Res Soul\n", encoding="utf-8")
+            (home / "memories" / "MEMORY.md").write_text("Res Mem 1", encoding="utf-8")
+            (home / "memories" / "USER.md").write_text("Res User 1", encoding="utf-8")
+            ctx = hermes_core.get_context(hermes_home=home, plugin_root=tmp_p)
+            with mock.patch.object(hermes_mcp.hermes_core, "get_context", return_value=ctx):
+                self.assertIn("# Res Soul", hermes_mcp.hermes_resource_soul())
+                self.assertIn("Res Mem 1", hermes_mcp.hermes_resource_memory())
+                self.assertIn("Res User 1", hermes_mcp.hermes_resource_user())
+                with mock.patch.object(
+                    hermes_mcp.hermes_runtime,
+                    "get_runtime_status",
+                    return_value={"ok": True, "profile": "default", "gateway": {"online": False}},
+                ):
+                    rt_json = json.loads(hermes_mcp.hermes_resource_runtime_status())
+                    self.assertTrue(rt_json["ok"])
 
 
 if __name__ == "__main__":

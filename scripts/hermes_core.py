@@ -729,6 +729,7 @@ def get_session_messages(
     session_id: str,
     profile: str | None = None,
     limit: int = 40,
+    include_tools: bool = False,
     hermes_home: str | pathlib.Path | None = None,
     plugin_root: pathlib.Path | None = None,
 ) -> dict[str, Any]:
@@ -750,16 +751,45 @@ def get_session_messages(
         if srow is None:
             raise ValueError(f"Session '{session_id}' not found in profile '{name}'")
 
-        mrows = conn.execute(
-            """
-            SELECT id, role, content, tool_name, timestamp
-            FROM messages
-            WHERE session_id = ? AND COALESCE(active, 1) = 1
-            ORDER BY id DESC
-            LIMIT ?
-            """,
-            (session_id, limit),
-        ).fetchall()
+        if include_tools:
+            mrows = conn.execute(
+                """
+                SELECT id, role, content, tool_name, timestamp
+                FROM messages
+                WHERE session_id = ? AND COALESCE(active, 1) = 1
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (session_id, limit),
+            ).fetchall()
+            omitted_tool_count = 0
+        else:
+            omitted_tool_count = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM messages
+                    WHERE session_id = ?
+                      AND COALESCE(active, 1) = 1
+                      AND (role = 'tool' OR TRIM(COALESCE(content, '')) = '')
+                    """,
+                    (session_id,),
+                ).fetchone()[0]
+            )
+            mrows = conn.execute(
+                """
+                SELECT id, role, content, tool_name, timestamp
+                FROM messages
+                WHERE session_id = ?
+                  AND COALESCE(active, 1) = 1
+                  AND role <> 'tool'
+                  AND TRIM(COALESCE(content, '')) <> ''
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (session_id, limit),
+            ).fetchall()
+
         messages = []
         for r in reversed(mrows):
             content = r["content"] or ""
@@ -778,6 +808,8 @@ def get_session_messages(
         return {
             "profile": name,
             "session": _row_to_session(srow),
+            "include_tools": bool(include_tools),
+            "omitted_tool_count": omitted_tool_count,
             "messages": messages,
         }
     finally:
@@ -994,29 +1026,126 @@ def save_skill(
     }
 
 
+def _read_kanban_db(db_path: pathlib.Path, board_slug: str, limit: int = 100) -> tuple[list[dict[str, Any]], dict[str, int], int]:
+    """Read tasks and status counts from one kanban.db strictly read-only."""
+    if not db_path.is_file():
+        return [], {}, 0
+    conn = _open_ro_sqlite(db_path)
+    try:
+        counts_rows = conn.execute(
+            "SELECT COALESCE(status, 'unknown') AS status, COUNT(*) AS cnt FROM tasks GROUP BY status"
+        ).fetchall()
+        status_counts = {str(r["status"]): int(r["cnt"]) for r in counts_rows}
+        total_tasks = sum(status_counts.values())
+        rows = conn.execute(
+            "SELECT id, title, body, assignee, status, priority, created_by, created_at "
+            "FROM tasks ORDER BY priority DESC, created_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        tasks = [{**dict(r), "board": board_slug} for r in rows]
+        return tasks, status_counts, total_tasks
+    except sqlite3.OperationalError:
+        return [], {}, 0
+    finally:
+        conn.close()
+
+
+def _discover_kanban_boards(pdir: pathlib.Path, home: pathlib.Path) -> list[dict[str, Any]]:
+    """Discover default kanban.db plus named boards under kanban/boards/<slug>/kanban.db."""
+    seen_paths: set[pathlib.Path] = set()
+    entries: list[dict[str, Any]] = []
+
+    default_db = pdir / "kanban.db" if (pdir / "kanban.db").is_file() else home / "kanban.db"
+    if default_db.is_file():
+        resolved = default_db.resolve()
+        seen_paths.add(resolved)
+        entries.append(
+            {
+                "slug": "default",
+                "name": "Default",
+                "description": "",
+                "default_workdir": None,
+                "archived": False,
+                "kanban_db": default_db,
+            }
+        )
+
+    board_roots: list[pathlib.Path] = [pdir / "kanban" / "boards"]
+    if (home / "kanban" / "boards").resolve() != (pdir / "kanban" / "boards").resolve():
+        board_roots.append(home / "kanban" / "boards")
+
+    for broot in board_roots:
+        if not broot.is_dir():
+            continue
+        for bdir in sorted(broot.iterdir(), key=lambda p: p.name.lower()):
+            if not bdir.is_dir():
+                continue
+            db_file = bdir / "kanban.db"
+            if not db_file.is_file():
+                continue
+            resolved = db_file.resolve()
+            if resolved in seen_paths:
+                continue
+            seen_paths.add(resolved)
+            meta: dict[str, Any] = {}
+            meta_file = bdir / "board.json"
+            if meta_file.is_file():
+                try:
+                    loaded = json.loads(meta_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        meta = loaded
+                except Exception:
+                    meta = {}
+            slug = str(meta.get("slug") or bdir.name)
+            entries.append(
+                {
+                    "slug": slug,
+                    "name": str(meta.get("name") or slug),
+                    "description": str(meta.get("description") or ""),
+                    "default_workdir": meta.get("default_workdir"),
+                    "archived": bool(meta.get("archived", False)),
+                    "kanban_db": db_file,
+                }
+            )
+    return entries
+
+
 def inspect_boards(
     profile: str | None = None,
+    board: str = "",
     hermes_home: str | pathlib.Path | None = None,
     plugin_root: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     root = plugin_root or PLUGIN_ROOT
     name, pdir = resolve_profile(profile, hermes_home, root)
-    home = get_hermes_home(hermes_home)
+    home = get_hermes_home(hermes_home, root)
 
-    # kanban.db may live at profile or root home
+    board_filter = (board or "").strip().lower()
+    discovered = _discover_kanban_boards(pdir, home)
     kanban_path = pdir / "kanban.db" if (pdir / "kanban.db").exists() else home / "kanban.db"
+
+    boards_out: list[dict[str, Any]] = []
     kanban_tasks: list[dict[str, Any]] = []
-    if kanban_path.exists():
-        conn = _open_ro_sqlite(kanban_path)
-        try:
-            rows = conn.execute(
-                "SELECT id, title, body, assignee, status, priority, created_by, created_at FROM tasks ORDER BY priority DESC, created_at DESC LIMIT 100"
-            ).fetchall()
-            kanban_tasks = [dict(r) for r in rows]
-        except sqlite3.OperationalError:
-            kanban_tasks = []
-        finally:
-            conn.close()
+    for entry in discovered:
+        slug = entry["slug"]
+        bname = entry["name"]
+        if board_filter and board_filter not in (slug.lower(), bname.lower()):
+            continue
+        tasks, status_counts, total_tasks = _read_kanban_db(entry["kanban_db"], slug)
+        boards_out.append(
+            {
+                "slug": slug,
+                "name": bname,
+                "description": entry["description"],
+                "default_workdir": entry["default_workdir"],
+                "archived": entry["archived"],
+                "kanban_db": str(entry["kanban_db"]),
+                "total_tasks": total_tasks,
+                "status_counts": status_counts,
+                "tasks": tasks,
+            }
+        )
+        kanban_tasks.extend(tasks)
 
     projects_path = pdir / "projects.db" if (pdir / "projects.db").exists() else home / "projects.db"
     projects: list[dict[str, Any]] = []
@@ -1062,6 +1191,9 @@ def inspect_boards(
 
     return {
         "profile": name,
+        "board_filter": board_filter or None,
+        "available_boards": [e["slug"] for e in discovered],
+        "boards": boards_out,
         "kanban_db": str(kanban_path),
         "kanban_tasks": kanban_tasks,
         "projects_db": str(projects_path),
@@ -1071,9 +1203,14 @@ def inspect_boards(
     }
 
 
-def build_agents_rule_markdown(ctx: dict[str, Any]) -> str:
+def build_agents_rule_markdown(ctx: dict[str, Any], *, inline_soul: bool = False) -> str:
     profile = ctx["profile"]
-    soul_text = ctx["soul"]["content"].strip() or "You are Hermes Agent, built by Nous Research."
+    # A raw persona in Antigravity's global rules can cause generation to
+    # return HTTP 429 even with quota available. Keep the full text in MCP.
+    if inline_soul:
+        soul_text = ctx["soul"]["content"].strip() or "You are Hermes Agent, built by Nous Research."
+    else:
+        soul_text = "For this profile's communication preferences, consult `soul.content` via `hermes_get_context` when needed."
     user_entries = ctx["user"]["entries"]
     mem_entries = ctx["memory"]["entries"]
 
@@ -1165,7 +1302,14 @@ def sync_agents_rule(
     codex_sync = None
     codex_target = (state.get("codex_agents_md") or "").strip()
     if codex_target:
-        codex_sync = sync_fenced_agents_md(codex_target, doc)
+        codex_doc = build_agents_rule_markdown(ctx, inline_soul=True)
+        codex_sync = sync_fenced_agents_md(codex_target, codex_doc)
+
+    claude_sync = None
+    claude_target = (state.get("claude_md") or "").strip()
+    if claude_target:
+        claude_doc = build_agents_rule_markdown(ctx, inline_soul=True)
+        claude_sync = sync_fenced_agents_md(claude_target, claude_doc)
 
     return {
         "path": str(target),
@@ -1175,4 +1319,5 @@ def sync_agents_rule(
         "memory_pct": ctx["memory"]["pct_used"],
         "user_pct": ctx["user"]["pct_used"],
         "codex_agents_md": codex_sync,
+        "claude_md": claude_sync,
     }

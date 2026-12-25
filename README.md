@@ -1,22 +1,27 @@
 # Hermes Bridge
 
-A cross-platform MCP bridge for **Hermes Agent** — packaged as a native **Google Antigravity** plugin (MCP server, MCP App side-pane GUI, SessionStart hook, and skill) with built-in **OpenAI Codex Desktop / CLI** support, working with both a live local Hermes installation (Windows, macOS, Linux) **and** standalone imported Hermes backups.
+A cross-platform MCP bridge for **Hermes Agent** — packaged as a native **Google Antigravity** plugin (MCP server, MCP App side-pane GUI, SessionStart hook, MCP Resources, and skill) with built-in **OpenAI Codex Desktop / CLI** and **Claude Code** installers, working with both a live local Hermes installation (Windows, macOS, Linux) **and** standalone imported Hermes backups.
 
 ## Features
 
 - **Live Gateway Bridge (`scripts/hermes_gateway_pipe.py`, `scripts/hermes_gateway_ws.py`, `scripts/hermes_jobs.py`)**
-  - Dispatches turns, polls status, relays explicit user `clarify` / `approval` responses, and cancels active runs directly through your running local Hermes Desktop Gateway (`ws://127.0.0.1:9120/api/ws`)—without spawning competing `hermes chat -q` subprocesses.
+  - Dispatches turns, polls status, relays explicit user `clarify` / `approval` responses (including Hermes `v1.1.0` `approval_kind`, `why`, `effect`, `runs_on`, and `remaining_s` countdown metadata), and cancels active runs directly through your running local Hermes Desktop Gateway (`ws://127.0.0.1:9120/api/ws`)—without spawning competing `hermes chat -q` subprocesses.
   - Authenticates via OS-ACL local control pipe/socket single-use tickets (`\\.\pipe\hermes-gateway-<hash>` with same-user SID + elevation check on Windows; `AF_UNIX` on POSIX)—**zero secrets or tokens read from disk**.
-  - Hard-enforces `yolo=False` (never auto-approves proposals), per-session busy guards, `idempotency_key` deduplication, secret redaction, loopback `proxy=None`, anti-recursion worker blocking, and Desktop/Mobile live sync (`session.detach` without closing sessions).
+  - Hard-enforces `yolo=False` (never auto-approves proposals), per-session busy guards, `idempotency_key` deduplication, secret redaction, loopback `proxy=None`, anti-recursion worker blocking, line-boundary output clipping, and Desktop/Mobile live sync (`session.detach` without closing sessions).
+  - Surfaces live tool activity (`tool.start`/`tool.complete`/`tool.progress`), active `hermes-teammates` workers, and MCP `ctx.report_progress` heartbeats during `wait_seconds > 0`.
   - Tracks dispatch receipts in a gitignored plugin-local SQLite WAL store (`data/jobs.db`), keeping Hermes's own `state.db`, `kanban.db`, `projects.db`, and `hermes-teammates/data.db` strictly read-only (`?mode=ro`).
-- **Always-On Persona & Memory Sync (`rules/AGENTS.md` + `hooks.json`)**
-  - Automatically syncs the active profile's `SOUL.md`, `USER.md`, and `MEMORY.md` into `rules/AGENTS.md` on `SessionStart` and whenever you switch profiles, edit memory, or import a backup.
-- **Interactive Side-Pane GUI (`ui/app.html`)**
-  - Five tabs rendered natively inside Antigravity via `@modelcontextprotocol/ext-apps`:
+- **Always-On Memory & Persona Sync (`rules/AGENTS.md`, `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`)**
+  - Automatically syncs the active profile's `USER.md` and `MEMORY.md` into Antigravity `rules/AGENTS.md` (keeping `SOUL.md` discoverable via `hermes_get_context` / `hermes://context/soul` to avoid backend rule-prompt 429 collisions) and syncs fenced `<!-- HERMES-SYNC:START --> ... <!-- HERMES-SYNC:END -->` blocks (with `SOUL.md` included) into Codex and Claude Code on `SessionStart` and on profile/memory/backup changes.
+- **MCP Standards (`ToolAnnotations` & Read-Only Resources)**
+  - Every tool declares standard MCP `ToolAnnotations` (`read_only_hint`, `destructive_hint`, `idempotent_hint`, `open_world_hint`).
+  - Exposes read-only MCP Resources: `hermes://context/soul`, `hermes://context/memory`, `hermes://context/user`, and `hermes://runtime/status` alongside the `ui://hermes/app.html` MCP App.
+- **Interactive 6-Tab GUI (`ui/app.html` + `scripts/hermes_web.py`)**
+  - Rendered natively inside Antigravity via `@modelcontextprotocol/ext-apps` or over loopback token-auth HTTP for Codex / Claude Code:
     - **Memory & Soul** — View/edit `MEMORY.md` (2,200-char cap), `USER.md` (1,375-char cap), and `SOUL.md` with live character-budget meters, duplicate-entry hints, and one-click *Attach to Chat*.
-    - **Sessions** — Read-only SQLite FTS5 full-text search across `state.db` transcripts.
+    - **Sessions** — Read-only SQLite FTS5 full-text search across `state.db` transcripts with optional tool-call toggle (`include_tools`).
     - **Skills** — Browse, filter (custom/bundled/category), inspect, and attach Hermes `SKILL.md` playbooks.
-    - **Kanban & Cron** — Read-only view of `kanban.db`, `projects.db`, and `cron/jobs.json`.
+    - **Kanban & Cron** — Read-only multi-board view across default `kanban.db` and `kanban/boards/*/kanban.db`, `projects.db`, and `cron/jobs.json`.
+    - **Runtime & Jobs** — Live Gateway health, enriched ProviderRouter quotas & GPU `llama-swap` status, dispatched jobs with explicit Approve/Deny/Reply & Cancel controls, and `hermes-teammates` / `work/` hygiene.
     - **Backup / Import** — Inspect and import `.zip`, `.tar.gz`, or copied Hermes folders, upload smaller archives directly (up to 25 MiB), export sanitized `.zip` backups, and switch data directories.
 - **Secret-Safe Portable Backups (`scripts/hermes_backup.py`)**
   - Uses a strict **allowlist + secret blocklist** on both export and import.
@@ -30,26 +35,27 @@ A cross-platform MCP bridge for **Hermes Agent** — packaged as a native **Goog
 
 ```text
 .
-├── plugin.json                      # Antigravity plugin manifest (v1.2.0)
+├── plugin.json                      # Antigravity plugin manifest (v1.3.0)
 ├── LICENSE                          # MIT License
 ├── requirements.txt                 # mcp>=2.0.0,<3.0.0 and websockets>=15.0,<17.0
-├── install.sh                       # macOS / Linux installer (creates .venv, mcp_config.json, hooks.json)
-├── install.ps1                      # Windows PowerShell installer
+├── install.sh                       # macOS / Linux installer (Antigravity, --codex, --claude-code, --all)
+├── install.ps1                      # Windows PowerShell installer (Antigravity, -Codex, -ClaudeCode, -All)
 ├── assets/logo.svg                  # Plugin icon
-├── server/hermes_mcp.py             # MCP server & MCP App host (hermes_hub, 19 tools)
+├── server/hermes_mcp.py             # MCP server & MCP App host (hermes_hub: 20 tools + 5 resources)
 ├── scripts/
-│   ├── hermes_core.py               # Profile, memory, FTS5 session, skills, boards & AGENTS.md sync
+│   ├── hermes_core.py               # Profile, memory, FTS5 session, multi-board Kanban, skills & rules sync
 │   ├── hermes_backup.py             # Secret-safe export, inspect, and import engine
 │   ├── hermes_gateway_pipe.py       # OS-ACL Windows Named Pipe / POSIX socket ticket client
 │   ├── hermes_gateway_ws.py         # Async canonical hermes-gateway-v1 WebSocket bridge
 │   ├── hermes_jobs.py               # Plugin-local SQLite WAL job store & idempotency/busy guards
-│   ├── hermes_runtime.py            # Read-only gateway, teammates ledger, work/ hygiene & quota inspector
-│   ├── hermes_web.py                # Loopback token-authenticated web GUI (for Codex)
+│   ├── hermes_runtime.py            # Read-only gateway, teammates ledger, work/ hygiene & enriched quota inspector
+│   ├── hermes_web.py                # Loopback token-authenticated web GUI (for Codex / Claude Code)
 │   ├── codex_setup.py               # Idempotent Codex Desktop/CLI configurator
+│   ├── claude_setup.py              # Idempotent Claude Code configurator (~/.claude.json, settings.json, CLAUDE.md)
 │   ├── package_plugin.py            # Builds clean distributable plugin .zip (and optional backup .zip)
-│   └── session_start_hook.py        # Antigravity SessionStart hook
+│   └── session_start_hook.py        # Antigravity, Codex & Claude Code SessionStart hook
 ├── skills/hermes-memory/SKILL.md    # Agent guidance for all hermes_hub tools
-├── ui/app.html                      # Single-file MCP App dashboard
+├── ui/app.html                      # Single-file 6-tab MCP App dashboard
 └── tests/
     ├── test_backup_and_core.py
     ├── test_codex_and_web.py
@@ -87,53 +93,61 @@ Enable **Hermes Agent** under **Customizations → Plugins** in Antigravity (res
    .venv\Scripts\python.exe scripts\package_plugin.py --export-backup "$HOME\Downloads\hermes-backup.zip"
    ```
 
-   - Plugin archive: `dist/hermes-bridge-v1.2.0.zip`
+   - Plugin archive: `dist/hermes-bridge-v1.3.0.zip`
    - Backup archive: `~/Downloads/hermes-backup.zip` (add `--no-sessions` to omit `state.db`, or `--profiles <name>` to export specific profiles).
 
 2. **On the target machine**, unzip and install (with optional immediate import):
 
    ```bash
-   unzip hermes-bridge-v1.2.0.zip
-   cd hermes-bridge-v1.2.0
+   unzip hermes-bridge-v1.3.0.zip
+   cd hermes-bridge-v1.3.0
    ./install.sh --import ~/Downloads/hermes-backup.zip
    ```
 
-   Optional flags for `install.sh`: `--dest <DIR>`, `--import <PATH>`, `--no-sessions`, `--merge`, `--codex`, `--both`.
+   Optional flags for `install.sh`: `--dest <DIR>`, `--import <PATH>`, `--no-sessions`, `--merge`, `--codex`, `--claude-code`, `--both`, `--all`.
 
-## MCP Tools Reference (`hermes_hub` — 19 Tools)
+## MCP Tools & Resources Reference (`hermes_hub` — 20 Tools, 5 Resources)
 
 | Tool | Purpose |
 | :--- | :--- |
-| `hermes_dashboard` | Open/refresh the interactive side-pane GUI (`memory`, `sessions`, `skills`, `boards`, `backup`) |
+| `hermes_dashboard` | Open/refresh the interactive 6-tab GUI (`memory`, `sessions`, `skills`, `boards`, `runtime`, `backup`) |
 | `hermes_get_context` | Read `SOUL.md`, `USER.md`, `MEMORY.md`, char budgets, and duplicate hints |
-| `hermes_switch_profile` | Switch active profile and immediately resync `rules/AGENTS.md` |
+| `hermes_switch_profile` | Switch active profile and immediately resync synced rule files |
 | `hermes_update_memory` | Add/replace/remove/set entries in `memory`, `user`, or `soul` with cap, lock, and backup enforcement |
 | `hermes_search_sessions` | Query `state.db` via FTS5 (or list recent sessions) |
-| `hermes_get_session` | Read active messages for a specific session ID |
+| `hermes_get_session` | Read active messages for a specific session ID (`include_tools=False` default, configurable `max_chars`) |
 | `hermes_list_skills` / `hermes_read_skill` / `hermes_save_skill` | Browse, inspect, and curate `SKILL.md` files |
-| `hermes_inspect_boards` | Read-only view of `kanban.db`, `projects.db`, and `cron/jobs.json` |
+| `hermes_inspect_boards` | Read-only multi-board view of default `kanban.db`, `kanban/boards/*/kanban.db` (optional `board` filter), `projects.db`, and `cron/jobs.json` |
 | `hermes_inspect_backup` | Preview a `.zip`, `.tar.gz`, or folder backup (profiles, sizes, blocked secrets) |
 | `hermes_import_backup` | Import a backup from a local path (any size) into `~/.hermes-bridge/data` (or custom target) |
 | `hermes_import_backup_upload` | Import a base64-uploaded archive from the GUI (up to 25 MiB) |
 | `hermes_export_backup` | Export a sanitized, WAL-safe `.zip` backup |
 | `hermes_set_source` | Switch `hermes_home` between a live Hermes directory and an imported backup store |
-| `hermes_runtime_status` | Read-only local gateway health, `hermes-teammates/data.db` runs & scorecard, `work/` hygiene, optional quota snapshot, and bridge jobs |
-| `hermes_dispatch` | Send a prompt to a new or existing live Hermes Gateway session (`yolo=False`, busy guard, `idempotency_key` deduplication) |
-| `hermes_job_status` | Poll or wait (0..60s) on a dispatched job; surfaces `awaiting_input` (`clarify`/`approval`), terminal receipts, and bounded output tail |
+| `hermes_runtime_status` | Read-only local gateway health, `hermes-teammates/data.db` runs & scorecard, `work/` hygiene, enriched ProviderRouter quotas (binding, effective %, reset countdowns, cooldowns, Bifrost aliases), and bridge jobs |
+| `hermes_dispatch` | Send a prompt to a new or existing live Hermes Gateway session (`yolo=False`, busy guard, `idempotency_key` deduplication, MCP progress heartbeats) |
+| `hermes_job_status` | Poll or wait (0..60s) on a dispatched job; surfaces live tool activity, active teammates, `awaiting_input` (`clarify`/`approval` with `v1.1.0` metadata), terminal receipts, and line-clipped output tail |
 | `hermes_reply` | Relay an explicit user approval, clarify response, or follow-up turn to a job's session (never auto-approves) |
 | `hermes_job_cancel` | Cleanly interrupt an active turn via gateway RPC without killing the gateway PID |
 
-*(Note: Live Gateway Bridge dispatch/status/reply/cancel is verified on Windows against Hermes Agent `1.0.7` via overlapped Named Pipes; POSIX `AF_UNIX` control socket support is implemented for macOS/Linux and should be treated as experimental until verified on your target host.)*
+**Read-Only MCP Resources:** `ui://hermes/app.html` (MCP App), `hermes://context/soul`, `hermes://context/memory`, `hermes://context/user`, and `hermes://runtime/status`.
 
-## Using with Codex Desktop on macOS
+*(Note: Live Gateway Bridge dispatch/status/reply/cancel is verified on Windows against Hermes Agent `1.0.7`–`1.1.0` via overlapped Named Pipes; POSIX `AF_UNIX` control socket support is implemented for macOS/Linux and should be treated as experimental until verified on your target host.)*
+
+## Using with Codex Desktop or Claude Code
 
 ```bash
-unzip hermes-bridge-v1.2.0.zip
-cd hermes-bridge-v1.2.0
+# Codex Desktop / CLI (macOS / Linux)
 ./install.sh --codex --import ~/Downloads/hermes-backup.zip
+
+# Claude Code (macOS / Linux)
+./install.sh --claude-code
+
+# Windows PowerShell (Antigravity + Claude Code, or -All for all 3 hosts)
+.\install.ps1 -ClaudeCode
 ```
 
-`--codex` idempotently registers `[mcp_servers.hermes_hub]` in `~/.codex/config.toml`, merges `SessionStart` sync into `~/.codex/hooks.json`, installs `SKILL.md`, syncs a fenced `<!-- HERMES-SYNC:START --> ... <!-- HERMES-SYNC:END -->` block into `~/.codex/AGENTS.md`, and creates `start-hermes-ui.sh` for the loopback-only token-authenticated web GUI.
+- **`--codex` / `-Codex`** idempotently registers `[mcp_servers.hermes_hub]` in `~/.codex/config.toml`, merges `SessionStart` sync into `~/.codex/hooks.json`, installs `SKILL.md`, syncs a fenced `<!-- HERMES-SYNC:START --> ... <!-- HERMES-SYNC:END -->` block into `~/.codex/AGENTS.md`, and creates `start-hermes-ui.sh` for the loopback-only token-authenticated web GUI.
+- **`--claude-code` / `-ClaudeCode`** idempotently registers `mcpServers.hermes_hub` in `~/.claude.json` (preserving all other keys), merges a `SessionStart` hook (`--claude-code`) into `~/.claude/settings.json`, installs `~/.claude/skills/hermes-memory/SKILL.md`, and syncs a fenced `<!-- HERMES-SYNC:START --> ... <!-- HERMES-SYNC:END -->` block into `~/.claude/CLAUDE.md`.
 
 ## Running Tests
 

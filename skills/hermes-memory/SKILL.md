@@ -19,24 +19,26 @@ Provide seamless, secret-safe access to a local **Hermes Agent** installation (o
 
 ## Preferred Tools (`hermes_hub` MCP Server)
 Prefer the `hermes_hub` MCP tools over shell commands (they enforce file locking, backups, character caps, read-only SQLite access, and OS-ACL gateway authentication):
-1. `hermes_dashboard(tab, profile, query)` — Opens the interactive **Hermes** GUI in Antigravity's side pane / sidebar.
+1. `hermes_dashboard(tab, profile, query)` — Opens the interactive 6-tab **Hermes** GUI (`memory`, `sessions`, `skills`, `boards`, `runtime`, `backup`).
 2. `hermes_get_context(profile)` — Reads `SOUL.md`, `USER.md`, `MEMORY.md`, exact char budgets, and duplicate-entry hints.
-3. `hermes_switch_profile(profile)` — Switches the active profile and immediately resyncs `rules/AGENTS.md`.
+3. `hermes_switch_profile(profile)` — Switches the active profile and immediately resyncs synced rule files.
 4. `hermes_update_memory(target, action, content, index, match_text, profile)` — Adds, replaces, removes, or sets entries in `memory`, `user`, or `soul`. Enforces `\n§\n` separation, `.lock` files, pre-edit backups, and the 2,200 / 1,375 character budgets.
 5. `hermes_search_sessions(query, profile, limit)` — Queries `state.db` via `messages_fts` (FTS5) or lists recent sessions when `query` is empty.
-6. `hermes_get_session(session_id, profile, limit)` — Reads active messages from a specific session.
+6. `hermes_get_session(session_id, profile, limit, include_tools, max_chars)` — Reads active messages from a specific session (`include_tools=False` by default omits raw tool rows so turns remain readable within `max_chars`).
 7. `hermes_list_skills(profile, category, query)`, `hermes_read_skill(skill_name, profile)`, `hermes_save_skill(category, skill_name, content, profile)` — Browse, inspect, or curate Hermes skills.
-8. `hermes_inspect_boards(profile)` — Read-only view of `kanban.db`, `projects.db`, and `cron/jobs.json`.
+8. `hermes_inspect_boards(profile, board)` — Read-only multi-board view of default `kanban.db`, named `kanban/boards/*/kanban.db` (with optional `board` slug filter), `projects.db`, and `cron/jobs.json`.
 9. `hermes_inspect_backup(source_path)` — Preview a `.zip`, `.tar.gz`, or directory Hermes backup before importing (profiles, file counts, sizes, blocked secrets).
-10. `hermes_import_backup(source_path, target_dir, profiles, mode, include_sessions, include_boards, include_skills, activate)` — Import a Hermes backup into a local store (default `~/.hermes-bridge/data`), strictly blocking secrets/credentials, and activate it in Antigravity.
+10. `hermes_import_backup(source_path, target_dir, profiles, mode, include_sessions, include_boards, include_skills, activate)` — Import a Hermes backup into a local store (default `~/.hermes-bridge/data`), strictly blocking secrets/credentials, and activate it.
 11. `hermes_import_backup_upload(filename, data_base64, ...)` — Import a base64-uploaded archive from the GUI (up to 25 MiB).
 12. `hermes_export_backup(output_path, profiles, include_sessions, include_boards, include_skills)` — Export a sanitized, WAL-safe `.zip` backup ready for another machine.
 13. `hermes_set_source(hermes_home, active_profile)` — Switch the active Hermes data directory between a live install and an imported store.
-14. `hermes_runtime_status(profile, limit)` — Read-only gateway health (PID, version, served profiles via OS-ACL control pipe/socket), `hermes-teammates/data.db` recent runs + role scorecard, `work/` hygiene, optional ProviderRouter quota snapshot, and bridge jobs.
-15. `hermes_dispatch(prompt, profile, session_id, title, workdir, idempotency_key, wait_seconds)` — Send a prompt to the running Hermes Gateway over its canonical loopback WebSocket (`:9120/api/ws`, zero secrets, `yolo=False`, Desktop/Mobile live sync, per-session busy guard, `idempotency_key` deduplication).
-16. `hermes_job_status(job_id, wait_seconds, tail_chars)` — Poll or wait (0..60s) on a dispatched job; surfaces `running`, `awaiting_input` (`clarify` or `approval` prompt), `completed`, `failed`, or `cancelled` plus bounded output tail.
+14. `hermes_runtime_status(profile, limit)` — Read-only gateway health (PID, version, served profiles via OS-ACL control pipe/socket), `hermes-teammates/data.db` recent runs + role scorecard, `work/` hygiene, enriched ProviderRouter quota snapshot (binding, effective %, reset countdowns, cooldowns, Bifrost aliases), and bridge jobs.
+15. `hermes_dispatch(prompt, profile, session_id, title, workdir, idempotency_key, wait_seconds)` — Send a prompt to the running Hermes Gateway over its canonical loopback WebSocket (`:9120/api/ws`, zero secrets, `yolo=False`, Desktop/Mobile live sync, per-session busy guard, `idempotency_key` deduplication, MCP progress heartbeats).
+16. `hermes_job_status(job_id, wait_seconds, tail_chars)` — Poll or wait (0..60s) on a dispatched job; surfaces live tool activity, active teammates, `awaiting_input` (`clarify` or `approval` prompt with `v1.1.0` metadata), `completed`, `failed`, or `cancelled` status plus line-clipped output tail.
 17. `hermes_reply(job_id, message, wait_seconds)` — Relay an explicit user approval, clarify answer, or follow-up turn to the job's Hermes session (never auto-approves).
 18. `hermes_job_cancel(job_id, reason)` — Cleanly cancel/interrupt an active turn via gateway RPC without killing the gateway PID.
+
+Read-only MCP Resources are also exposed at `hermes://context/soul`, `hermes://context/memory`, `hermes://context/user`, and `hermes://runtime/status`.
 
 ## Constraints
 * **Never** alter `state.db`, `kanban.db`, `projects.db`, or `hermes-teammates/data.db` schemas or write to them directly (strictly `?mode=ro`).

@@ -181,6 +181,34 @@ def _default_provider_router_snapshot_path() -> pathlib.Path | None:
     return None
 
 
+def _format_countdown(seconds: float | None) -> str | None:
+    if seconds is None:
+        return None
+    sec = max(0, int(round(seconds)))
+    if sec < 60:
+        return f"{sec}s"
+    mins, rem_s = divmod(sec, 60)
+    hours, rem_m = divmod(mins, 60)
+    days, rem_h = divmod(hours, 24)
+    if days > 0:
+        return f"{days}d{rem_h}h"
+    if hours > 0:
+        return f"{hours}h{rem_m}m"
+    return f"{rem_m}m{rem_s:02d}s"
+
+
+def _seconds_until_iso(iso_ts: Any, now_dt: datetime) -> float | None:
+    if not isinstance(iso_ts, str) or not iso_ts.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(iso_ts.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return round(max(0.0, (dt - now_dt).total_seconds()), 1)
+    except ValueError:
+        return None
+
+
 def _inspect_quota_snapshot(snapshot_path: pathlib.Path | None = None) -> dict[str, Any]:
     path = snapshot_path or _default_provider_router_snapshot_path()
     if path is None or not path.is_file():
@@ -195,12 +223,15 @@ def _inspect_quota_snapshot(snapshot_path: pathlib.Path | None = None) -> dict[s
     except Exception as exc:
         return {"available": False, "error": f"{type(exc).__name__}"}
 
+    now_dt = datetime.now(timezone.utc)
     observed = data.get("observed_utc")
     age_seconds = None
     if isinstance(observed, str):
         try:
             dt = datetime.fromisoformat(observed.replace("Z", "+00:00"))
-            age_seconds = round(max(0.0, (datetime.now(timezone.utc) - dt).total_seconds()), 1)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            age_seconds = round(max(0.0, (now_dt - dt).total_seconds()), 1)
         except ValueError:
             pass
 
@@ -211,23 +242,62 @@ def _inspect_quota_snapshot(snapshot_path: pathlib.Path | None = None) -> dict[s
             if not isinstance(entry, dict):
                 continue
             buckets = entry.get("buckets") if isinstance(entry.get("buckets"), dict) else {}
-            compact_buckets = {
-                bname: {
+            compact_buckets: dict[str, Any] = {}
+            for bname, bval in buckets.items():
+                if not isinstance(bval, dict):
+                    continue
+                reset_utc = bval.get("reset_utc")
+                reset_secs = _seconds_until_iso(reset_utc, now_dt)
+                b_out: dict[str, Any] = {
                     "remaining_pct": bval.get("remaining_pct"),
-                    "reset_utc": bval.get("reset_utc"),
+                    "reset_utc": reset_utc,
                 }
-                for bname, bval in buckets.items()
-                if isinstance(bval, dict)
-            }
-            paid_summary[name] = {
-                "source": entry.get("source"),
+                if bval.get("effective_pct") is not None:
+                    b_out["effective_pct"] = bval.get("effective_pct")
+                if reset_secs is not None:
+                    b_out["reset_in_seconds"] = reset_secs
+                    b_out["reset_in"] = _format_countdown(reset_secs)
+                compact_buckets[bname] = b_out
+
+            source = entry.get("source")
+            retry_after = entry.get("retry_after_utc")
+            retry_secs = _seconds_until_iso(retry_after, now_dt)
+            err = entry.get("error")
+            if source == "cooldown" or retry_after:
+                pool_status = "cooldown"
+            elif err:
+                pool_status = "error"
+            elif compact_buckets:
+                pool_status = "ok"
+            else:
+                pool_status = "unknown"
+
+            p_out: dict[str, Any] = {
+                "source": source,
                 "binding": entry.get("binding"),
+                "status": pool_status,
                 "buckets": compact_buckets,
             }
+            if retry_after:
+                p_out["retry_after_utc"] = retry_after
+                if retry_secs is not None:
+                    p_out["retry_in_seconds"] = retry_secs
+                    p_out["retry_in"] = _format_countdown(retry_secs)
+            if err:
+                p_out["error"] = str(err)[:240]
+            paid_summary[name] = p_out
 
     gw = data.get("gateway") if isinstance(data.get("gateway"), dict) else {}
-    vkeys = (gw.get("configured_routes") or {}).get("virtual_keys") if isinstance(gw.get("configured_routes"), dict) else {}
+    cfg_routes = gw.get("configured_routes") if isinstance(gw.get("configured_routes"), dict) else {}
+    vkeys = cfg_routes.get("virtual_keys") if isinstance(cfg_routes.get("virtual_keys"), dict) else {}
     free_vk = vkeys.get("free-cloud") if isinstance(vkeys, dict) else {}
+    free_aliases_raw = cfg_routes.get("free_aliases")
+    if isinstance(free_aliases_raw, dict):
+        free_aliases = sorted(str(k) for k in free_aliases_raw.keys())
+    elif isinstance(free_aliases_raw, list):
+        free_aliases = [str(x) for x in free_aliases_raw if x]
+    else:
+        free_aliases = []
     local_ls = (data.get("local") or {}).get("llama_swap") if isinstance(data.get("local"), dict) else {}
 
     return {
@@ -239,6 +309,7 @@ def _inspect_quota_snapshot(snapshot_path: pathlib.Path | None = None) -> dict[s
             "status": gw.get("status"),
             "free_cloud_limit": free_vk.get("request_max_limit") if isinstance(free_vk, dict) else None,
             "free_cloud_window": free_vk.get("request_reset_duration") if isinstance(free_vk, dict) else None,
+            "free_aliases": free_aliases,
         },
         "llama_swap": {
             "status": local_ls.get("status") if isinstance(local_ls, dict) else None,

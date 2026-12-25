@@ -13,6 +13,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import pathlib
 import secrets
@@ -30,6 +31,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import hermes_backup  # noqa: E402
 import hermes_core  # noqa: E402
+import hermes_gateway_ws  # noqa: E402
+import hermes_runtime  # noqa: E402
 
 DEFAULT_PORT = 47831
 MAX_REQUEST_BYTES = 40 * 1024 * 1024  # 40 MiB (covers 25 MiB base64 uploads)
@@ -50,14 +53,20 @@ def dispatch_tool(
         query = str(args.get("query") or "")
         ctx = hermes_core.get_context(profile=profile, plugin_root=root)
         resolved = ctx["profile"]
+        runtime: dict[str, Any] | None = None
         if ctx.get("initialized"):
             sessions = hermes_core.search_sessions(query=query, profile=resolved, limit=25, plugin_root=root)
             skills = hermes_core.list_skills(profile=resolved, plugin_root=root)
             boards = hermes_core.inspect_boards(profile=resolved, plugin_root=root)
+            if ctx.get("source_mode") == "live":
+                try:
+                    runtime = hermes_runtime.get_runtime_status(profile=resolved, limit=15, plugin_root=root)
+                except Exception:
+                    runtime = None
         else:
             sessions = {"profile": resolved, "query": "", "mode": "recent", "sessions": []}
             skills = {"profile": resolved, "skills_dir": "", "total": 0, "skills": []}
-            boards = {"profile": resolved, "kanban_tasks": [], "projects": [], "cron_jobs": []}
+            boards = {"profile": resolved, "boards": [], "kanban_tasks": [], "projects": [], "cron_jobs": []}
         default_tab = "memory" if ctx.get("initialized") else "backup"
         return {
             "tab": tab or default_tab,
@@ -65,6 +74,7 @@ def dispatch_tool(
             "sessions": sessions,
             "skills": skills,
             "boards": boards,
+            "runtime": runtime,
             "default_imported_home": str(hermes_core.DEFAULT_IMPORTED_HOME),
         }
 
@@ -98,6 +108,7 @@ def dispatch_tool(
             session_id=str(args["session_id"]),
             profile=args.get("profile") or None,
             limit=int(args.get("limit") or 40),
+            include_tools=bool(args.get("include_tools", False)),
             plugin_root=root,
         )
 
@@ -126,7 +137,11 @@ def dispatch_tool(
         )
 
     if name == "hermes_inspect_boards":
-        return hermes_core.inspect_boards(profile=args.get("profile") or None, plugin_root=root)
+        return hermes_core.inspect_boards(
+            profile=args.get("profile") or None,
+            board=str(args.get("board") or ""),
+            plugin_root=root,
+        )
 
     if name == "hermes_inspect_backup":
         return hermes_backup.inspect_backup(source_path=str(args["source_path"]))
@@ -174,6 +189,42 @@ def dispatch_tool(
             active_profile=args.get("active_profile") or None,
             source_mode="live",
             plugin_root=root,
+        )
+
+    if name == "hermes_runtime_status":
+        return hermes_runtime.get_runtime_status(
+            profile=str(args.get("profile") or "default"),
+            limit=int(args.get("limit") or 20),
+            plugin_root=root,
+        )
+
+    if name == "hermes_job_status":
+        return asyncio.run(
+            hermes_gateway_ws.get_job_status(
+                job_id=str(args["job_id"]),
+                wait_seconds=float(args.get("wait_seconds") or 0),
+                tail_chars=int(args.get("tail_chars") or 4000),
+                plugin_root=root,
+            )
+        )
+
+    if name == "hermes_reply":
+        return asyncio.run(
+            hermes_gateway_ws.reply_to_job(
+                job_id=str(args["job_id"]),
+                message=str(args["message"]),
+                wait_seconds=float(args.get("wait_seconds") or 0),
+                plugin_root=root,
+            )
+        )
+
+    if name == "hermes_job_cancel":
+        return asyncio.run(
+            hermes_gateway_ws.cancel_job(
+                job_id=str(args["job_id"]),
+                reason=str(args.get("reason") or ""),
+                plugin_root=root,
+            )
         )
 
     raise ValueError(f"Unknown tool: {name}")

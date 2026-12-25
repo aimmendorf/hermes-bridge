@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     usage_json TEXT,
     error TEXT,
     turn_count INTEGER NOT NULL DEFAULT 1,
+    turn_started_at REAL,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     completed_at REAL
@@ -126,7 +127,11 @@ class JobStore:
     def _init_schema(self) -> None:
         with self._connect(immediate=False) as conn:
             conn.executescript(_SCHEMA)
-            conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')")
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+            if "turn_started_at" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN turn_started_at REAL")
+                conn.execute("UPDATE jobs SET turn_started_at = created_at WHERE turn_started_at IS NULL")
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '2')")
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -227,13 +232,13 @@ class JobStore:
                 INSERT INTO jobs (
                     job_id, profile, session_id, admission_id, idempotency_key,
                     request_fingerprint, status, title, workdir, execution_generation,
-                    turn_count, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    turn_count, turn_started_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
                 """,
                 (
                     jid, prof, session_id, admission_id, idempotency_key,
                     request_fingerprint, status, title, workdir, execution_generation,
-                    now, now,
+                    now, now, now,
                 ),
             )
             created = conn.execute("SELECT * FROM jobs WHERE job_id=?", (jid,)).fetchone()
@@ -249,6 +254,7 @@ class JobStore:
         pending_prompt: dict[str, Any] | None = None,
         clear_pending: bool = False,
         last_output: str | None = None,
+        clear_output: bool = False,
         usage: dict[str, Any] | None = None,
         error: str | None = None,
         clear_error: bool = False,
@@ -282,7 +288,9 @@ class JobStore:
                 updates["pending_prompt_id"] = pending_prompt.get("prompt_id")
                 updates["pending_kind"] = pending_prompt.get("kind")
                 updates["pending_payload_json"] = json.dumps(pending_prompt, ensure_ascii=False)
-            if last_output is not None:
+            if clear_output:
+                updates["last_output"] = None
+            elif last_output is not None:
                 # Cap stored output to 64 KiB so jobs.db stays compact.
                 updates["last_output"] = last_output[-65536:]
             if usage is not None:
@@ -293,6 +301,7 @@ class JobStore:
                 updates["error"] = str(error)[:2000]
             if increment_turn:
                 updates["turn_count"] = int(row["turn_count"] or 1) + 1
+                updates["turn_started_at"] = now
 
             cols_sql = ", ".join(f"{k}=?" for k in updates)
             conn.execute(f"UPDATE jobs SET {cols_sql} WHERE job_id=?", (*updates.values(), job_id))

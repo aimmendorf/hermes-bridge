@@ -16,9 +16,11 @@ SCRIPTS_DIR = PLUGIN_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import claude_setup  # noqa: E402
 import codex_setup  # noqa: E402
 import hermes_core  # noqa: E402
 import hermes_web  # noqa: E402
+import session_start_hook  # noqa: E402
 
 
 class TestCodexAndWebUI(unittest.TestCase):
@@ -97,6 +99,19 @@ class TestCodexAndWebUI(unittest.TestCase):
             self.assertIn("<!-- HERMES-SYNC:START -->", agents_txt)
             self.assertIn("# Test Soul", agents_txt)
 
+            # Antigravity reads its own global rules on every turn. Keep the
+            # persona discoverable without injecting its raw text there.
+            rule = mock_plugin / "rules" / "AGENTS.md"
+            rule_text = rule.read_text(encoding="utf-8")
+            self.assertNotIn("# Test Soul", rule_text)
+            self.assertIn("hermes_get_context", rule_text)
+            self.assertIn("soul.content", rule_text)
+            self.assertIn("User 1", rule_text)
+            self.assertIn("Mem 1", rule_text)
+            ctx = hermes_core.get_context(plugin_root=mock_plugin)
+            self.assertEqual(ctx["soul"]["content"], "# Test Soul")
+            self.assertFalse(hermes_core.sync_agents_rule(plugin_root=mock_plugin)["changed"])
+
     def test_loopback_web_server_auth_and_tool_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_p = pathlib.Path(tmp)
@@ -156,10 +171,134 @@ class TestCodexAndWebUI(unittest.TestCase):
                     payload = json.loads(resp.read().decode("utf-8"))
                     self.assertTrue(payload["ok"])
                     self.assertEqual(payload["structuredContent"]["context"]["memory"]["entries"], ["Web Mem A"])
+                    self.assertIn("Runtime & Jobs", html)
+
+                # Authorized POST /api/tool dispatches hermes_runtime_status
+                req_rt = urllib.request.Request(
+                    f"{base}/api/tool",
+                    data=json.dumps({"name": "hermes_runtime_status", "arguments": {"profile": "default", "limit": 5}}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Hermes-Token": token},
+                    method="POST",
+                )
+                with opener.open(req_rt) as resp:
+                    self.assertEqual(resp.status, 200)
+                    payload_rt = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(payload_rt["ok"])
+                    self.assertEqual(payload_rt["structuredContent"]["profile"], "default")
+                    self.assertIn("gateway", payload_rt["structuredContent"])
             finally:
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=2)
+
+    def test_configure_claude_code_is_idempotent_and_non_destructive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = pathlib.Path(tmp)
+            mock_plugin = tmp_p / "plugin"
+            (mock_plugin / "skills" / "hermes-memory").mkdir(parents=True)
+            (mock_plugin / "skills" / "hermes-memory" / "SKILL.md").write_text(
+                "---\nname: hermes-memory\ndescription: test\n---\n",
+                encoding="utf-8",
+            )
+            (mock_plugin / "rules").mkdir(parents=True)
+
+            mock_hermes = tmp_p / "hermes_data"
+            (mock_hermes / "memories").mkdir(parents=True)
+            (mock_hermes / "SOUL.md").write_text("# Claude Soul Test", encoding="utf-8")
+            (mock_hermes / "memories" / "MEMORY.md").write_text("Claude Mem 1", encoding="utf-8")
+            (mock_hermes / "memories" / "USER.md").write_text("Claude User 1", encoding="utf-8")
+            hermes_core.save_bridge_state(
+                {"hermes_home": str(mock_hermes), "active_profile": "default", "source_mode": "imported"},
+                mock_plugin,
+            )
+
+            claude_home = tmp_p / ".claude"
+            claude_home.mkdir()
+            claude_json = tmp_p / ".claude.json"
+            claude_json.write_text(
+                json.dumps({"existingTopKey": "keep-me", "mcpServers": {"other": {"command": "echo"}}}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            (claude_home / "settings.json").write_text(
+                json.dumps(
+                    {
+                        "theme": "dark",
+                        "hooks": {
+                            "SessionStart": [
+                                {"matcher": "startup", "hooks": [{"type": "command", "command": "echo hi"}]}
+                            ]
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (claude_home / "CLAUDE.md").write_text("# My Personal Claude Rules\nKeep edits focused.\n", encoding="utf-8")
+
+            res1 = claude_setup.configure_claude_code(
+                plugin_root=mock_plugin,
+                claude_home=claude_home,
+                claude_json=claude_json,
+                python_bin="/opt/hermes/.venv/bin/python",
+            )
+            self.assertTrue(res1["ok"])
+            self.assertTrue(res1["claude_json"]["changed"])
+            self.assertTrue(res1["settings_json"]["changed"])
+
+            cj = json.loads(claude_json.read_text(encoding="utf-8"))
+            self.assertEqual(cj["existingTopKey"], "keep-me")
+            self.assertIn("other", cj["mcpServers"])
+            self.assertEqual(cj["mcpServers"]["hermes_hub"]["command"], "/opt/hermes/.venv/bin/python")
+
+            sj = json.loads((claude_home / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(sj["theme"], "dark")
+            ss_hooks = sj["hooks"]["SessionStart"]
+            self.assertEqual(len(ss_hooks), 2)
+            self.assertIn("--claude-code", ss_hooks[1]["hooks"][0]["command"])
+
+            self.assertTrue((claude_home / "skills" / "hermes-memory" / "SKILL.md").is_file())
+            claude_md_txt = (claude_home / "CLAUDE.md").read_text(encoding="utf-8")
+            self.assertIn("# My Personal Claude Rules", claude_md_txt)
+            self.assertIn("<!-- HERMES-SYNC:START -->", claude_md_txt)
+            self.assertIn("# Claude Soul Test", claude_md_txt)
+
+            # Antigravity rules/AGENTS.md must still keep SOUL.md out of inline rules
+            ag_rule = (mock_plugin / "rules" / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertNotIn("# Claude Soul Test", ag_rule)
+
+            # Re-running must be strictly idempotent (no duplicate hooks or diffs)
+            res2 = claude_setup.configure_claude_code(
+                plugin_root=mock_plugin,
+                claude_home=claude_home,
+                claude_json=claude_json,
+                python_bin="/opt/hermes/.venv/bin/python",
+            )
+            self.assertFalse(res2["claude_json"]["changed"])
+            self.assertFalse(res2["settings_json"]["changed"])
+            sj2 = json.loads((claude_home / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(sj2["hooks"]["SessionStart"]), 2)
+
+            # Corrupt JSON must raise instead of wiping user config
+            bad_json = tmp_p / "corrupt.json"
+            bad_json.write_text("{not valid json", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                claude_setup.upsert_claude_mcp_json(bad_json, "/bin/py", "/srv/mcp.py")
+
+    def test_session_start_hook_claude_code_output_schema(self) -> None:
+        import io
+        from unittest import mock
+
+        buf = io.StringIO()
+        fake_sync = {"profile": "default", "memory_pct": 97.5, "user_pct": 50.0}
+        with mock.patch.object(hermes_core, "sync_agents_rule", return_value=fake_sync), mock.patch.object(
+            sys, "stdout", buf
+        ), mock.patch.object(sys, "stdin", io.StringIO("")):
+            rc = session_start_hook.main(["--claude-code"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertEqual(parsed["hookSpecificOutput"]["hookEventName"], "SessionStart")
+        self.assertIn("97.5%", parsed["hookSpecificOutput"]["additionalContext"])
 
 
 if __name__ == "__main__":

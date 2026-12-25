@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Portable installer for the Hermes Agent plugin (macOS / Linux).
-# Supports Antigravity (default), Codex Desktop/CLI (--codex), or both (--both).
+# Portable installer for the Hermes Bridge plugin (macOS / Linux).
+# Supports Antigravity (default), Codex (--codex), Claude Code (--claude-code),
+# Antigravity + Codex (--both), or all three hosts (--all).
 # Usage:
 #   ./install.sh
 #   ./install.sh --codex
+#   ./install.sh --claude-code
 #   ./install.sh --both --import ~/Downloads/hermes-backup.zip
+#   ./install.sh --all
 #   ./install.sh --import ~/Downloads/hermes-backup.zip --no-sessions
 #   ./install.sh --dest ~/.gemini/config/plugins/hermes
 
@@ -17,6 +20,7 @@ IMPORT_PATH=""
 INCLUDE_SESSIONS="1"
 IMPORT_MODE="replace"
 INSTALL_CODEX="0"
+INSTALL_CLAUDE="0"
 INSTALL_ANTIGRAVITY="1"
 
 while [[ $# -gt 0 ]]; do
@@ -43,13 +47,24 @@ while [[ $# -gt 0 ]]; do
       INSTALL_ANTIGRAVITY="0"
       shift
       ;;
+    --claude-code)
+      INSTALL_CLAUDE="1"
+      INSTALL_ANTIGRAVITY="0"
+      shift
+      ;;
     --both)
       INSTALL_CODEX="1"
       INSTALL_ANTIGRAVITY="1"
       shift
       ;;
+    --all)
+      INSTALL_CODEX="1"
+      INSTALL_CLAUDE="1"
+      INSTALL_ANTIGRAVITY="1"
+      shift
+      ;;
     -h|--help)
-      echo "Usage: $0 [--codex | --both] [--dest DIR] [--import BACKUP_PATH] [--no-sessions] [--merge]"
+      echo "Usage: $0 [--codex | --claude-code | --both | --all] [--dest DIR] [--import BACKUP_PATH] [--no-sessions] [--merge]"
       exit 0
       ;;
     *)
@@ -59,8 +74,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "${INSTALL_CODEX}" == "1" && "${INSTALL_ANTIGRAVITY}" == "0" && "${DEST_EXPLICIT}" == "0" ]]; then
-  DEST_DIR="${HOME}/.codex/plugins/hermes"
+if [[ "${DEST_EXPLICIT}" == "0" && "${INSTALL_ANTIGRAVITY}" == "0" ]]; then
+  if [[ "${INSTALL_CODEX}" == "1" && "${INSTALL_CLAUDE}" == "0" ]]; then
+    DEST_DIR="${HOME}/.codex/plugins/hermes"
+  elif [[ "${INSTALL_CLAUDE}" == "1" && "${INSTALL_CODEX}" == "0" ]]; then
+    DEST_DIR="${HOME}/.claude/plugins/hermes"
+  fi
 fi
 
 echo "==> Installing Hermes Agent Antigravity plugin to: ${DEST_DIR}"
@@ -157,6 +176,12 @@ if [[ "${INSTALL_CODEX}" == "1" ]]; then
   "${PYTHON_BIN}" "${DEST_DIR}/scripts/codex_setup.py" --plugin-root "${DEST_DIR}" --python-bin "${PYTHON_BIN}"
 fi
 
+# 6. Optional Claude Code wiring
+if [[ "${INSTALL_CLAUDE}" == "1" ]]; then
+  echo "==> Configuring Claude Code (~/.claude.json, ~/.claude/settings.json, skills, CLAUDE.md)..."
+  "${PYTHON_BIN}" "${DEST_DIR}/scripts/claude_setup.py" --plugin-root "${DEST_DIR}" --python-bin "${PYTHON_BIN}"
+fi
+
 echo ""
 if [[ "${INSTALL_ANTIGRAVITY}" == "1" ]]; then
   echo "Done! Next steps in Antigravity:"
@@ -172,5 +197,12 @@ if [[ "${INSTALL_CODEX}" == "1" ]]; then
   echo "Done! Next steps in Codex Desktop (macOS):"
   echo "  1. Restart Codex Desktop so it loads [mcp_servers.hermes_hub] and ~/.codex/AGENTS.md."
   echo "  2. Start the side-pane web dashboard and open the printed URL in Codex's in-app browser:"
+  echo "       ${DEST_DIR}/start-hermes-ui.sh"
+fi
+if [[ "${INSTALL_CLAUDE}" == "1" ]]; then
+  echo ""
+  echo "Done! Next steps in Claude Code:"
+  echo "  1. Start a new Claude Code session so it loads mcpServers.hermes_hub and ~/.claude/CLAUDE.md."
+  echo "  2. Optionally start the local web dashboard:"
   echo "       ${DEST_DIR}/start-hermes-ui.sh"
 fi
