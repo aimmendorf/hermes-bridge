@@ -634,15 +634,21 @@ def session_hygiene(profile="", min_active_messages=100, min_active_kb=250, incl
     """Measure active UTF-8 bytes inside SQLite; never return message bodies."""
     name, directory = resolve_profile(profile or None, hermes_home, plugin_root)
     with closing(_open_ro_sqlite(directory / "state.db")) as db:
-        rows = db.execute("""
+        msg_cols = {row["name"] for row in db.execute("PRAGMA table_info(messages)").fetchall()}
+        live_filter = (
+            "COALESCE(m.active,1)=1 AND COALESCE(m.compacted,0)=0"
+            if "active" in msg_cols
+            else "COALESCE(m.compacted,0)=0"
+        )
+        rows = db.execute(f"""
             SELECT s.id AS session_id, s.title, s.source, s.cwd, s.project_id,
                    CASE WHEN s.ended_at IS NULL THEN 'open' ELSE 'ended' END AS status,
                    s.pinned, s.input_tokens, s.cache_read_tokens, s.last_activity_at,
                    s.compression_failure_error,
-                   COUNT(m.session_id) FILTER (WHERE COALESCE(m.compacted,0)=0) AS active_messages,
+                   COUNT(m.session_id) FILTER (WHERE {live_filter}) AS active_messages,
                    COUNT(m.session_id) FILTER (WHERE m.compacted<>0) AS compacted_messages,
                    COALESCE(SUM(length(CAST(m.content AS BLOB))) FILTER (
-                       WHERE COALESCE(m.compacted,0)=0), 0) / 1024.0 AS active_kb
+                       WHERE {live_filter}), 0) / 1024.0 AS active_kb
             FROM sessions s LEFT JOIN messages m ON m.session_id=s.id
             WHERE COALESCE(s.archived,0)=0 AND (? OR s.ended_at IS NULL)
             GROUP BY s.id ORDER BY active_kb DESC, s.id LIMIT ?

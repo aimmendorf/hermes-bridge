@@ -571,6 +571,31 @@ class TestCanonicalWSBridgeEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r['session_id'] for r in ended], ['s4'])
         self.assertEqual(ended[0]['status'], 'ended')
 
+    def test_hygiene_excludes_inactive_post_compaction_rows(self):
+        db = sqlite3.connect(self.hermes_home / 'state.db')
+        with db:
+            db.executescript("""
+                CREATE TABLE sessions(id TEXT PRIMARY KEY, title TEXT, source TEXT, cwd TEXT, project_id TEXT,
+                    ended_at REAL, pinned INTEGER, input_tokens INTEGER, cache_read_tokens INTEGER,
+                    last_activity_at REAL, compression_failure_error TEXT, archived INTEGER, runtime_revision INTEGER);
+                CREATE TABLE messages(session_id TEXT, content TEXT, active INTEGER, compacted INTEGER);
+                INSERT INTO sessions(id, archived, ended_at, runtime_revision) VALUES ('s_cmp', 0, NULL, 3);
+                INSERT INTO messages VALUES
+                    ('s_cmp', zeroblob(4096), 0, 0),
+                    ('s_cmp', zeroblob(4096), 0, 1),
+                    ('s_cmp', zeroblob(1024), 1, 0),
+                    ('s_cmp', zeroblob(1024), NULL, 0);
+            """)
+        db.close()
+        rows = hermes_core.session_hygiene(
+            hermes_home=self.hermes_home, min_active_messages=3, min_active_kb=3
+        )['sessions']
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['active_messages'], 2)
+        self.assertEqual(rows[0]['compacted_messages'], 1)
+        self.assertEqual(rows[0]['active_kb'], 2.0)
+        self.assertFalse(rows[0]['needs_rollover'])
+
     async def test_archive_exact_id_only(self):
         self.session_fixture()
         args = dict(hermes_home=self.hermes_home, ticket_factory=self.gw.ticket_grant)
