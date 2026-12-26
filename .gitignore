@@ -7,6 +7,7 @@ data/
 bridge_state.json
 mcp_config.json
 hooks.json
+sidecars/*/sidecar.json
 rules/AGENTS.md
 imported_data/
 dist/

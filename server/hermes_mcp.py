@@ -818,11 +818,46 @@ def hermes_runtime_status(profile: str = "default", limit: int = 20) -> CallTool
 
 
 @mcp.tool(
+    name="hermes_session_hygiene",
+    title="Inspect Session Hygiene",
+    description="Rank unarchived sessions by active message KB (read-only, no message bodies). Either threshold flags rollover; ended sessions are optional.",
+    annotations=_RO_ANNOTATIONS,
+    meta=SHARED_TOOL_META,
+)
+def hermes_session_hygiene(profile: str = "", min_active_messages: int = 100, min_active_kb: int = 250,
+                           include_ended: bool = False, limit: int = 25) -> CallToolResult:
+    try:
+        res = hermes_core.session_hygiene(profile, min_active_messages, min_active_kb, include_ended, limit)
+        lines = [f"{row['session_id']} ({row['status']}): {row['active_kb']:.2f} KB, "
+                 f"{row['active_messages']} active messages, needs_rollover={row['needs_rollover']}"
+                 for row in res['sessions']]
+        return _ok("\n".join(lines) or "No matching sessions.", res)
+    except Exception as exc:
+        return _err(hermes_core.redact_text(str(exc)))
+
+
+@mcp.tool(
+    name="hermes_archive_session",
+    title="Archive or Restore a Session",
+    description="Soft-archive one exact session ID, or restore with archived=false. Uses canonical :9120/api/ws session.mutate (operation=archive), not standalone session.archive, bulk CLI or direct database writes.",
+    annotations=_STATE_IDEMPOTENT_ANNOTATIONS,
+    meta=SHARED_TOOL_META,
+)
+async def hermes_archive_session(session_id: str, archived: bool = True, profile: str = "") -> CallToolResult:
+    try:
+        res = await hermes_gateway_ws.archive_session(session_id, archived, profile)
+        return _ok(f"Session {session_id}: archived={res['archived']}", res)
+    except Exception as exc:
+        return _err(hermes_core.redact_text(str(exc)))
+
+
+@mcp.tool(
     name="hermes_dispatch",
     title="Dispatch Turn to Running Hermes Gateway",
     description=(
         "Send a prompt to the running local Hermes Gateway over its canonical loopback WebSocket "
         "(zero secrets, OS-ACL ticket, preserves Desktop/Mobile sync and in-process hermes-teammates ownership). "
+        "For new sessions, project_id (ID or slug) overrides automatic project selection by workdir. "
         "Never uses --yolo or auto-approves proposals; enforces per-session busy guard and idempotency_key deduplication."
     ),
     annotations=_GATEWAY_OPEN_WORLD_ANNOTATIONS,
@@ -834,8 +869,10 @@ async def hermes_dispatch(
     session_id: str = "",
     title: str = "",
     workdir: str = "",
+    project_id: str = "",
     idempotency_key: str = "",
     wait_seconds: int = 0,
+    callback_conversation_id: str = "",
     ctx: Context | None = None,
 ) -> CallToolResult:
     try:
@@ -845,8 +882,10 @@ async def hermes_dispatch(
             session_id=session_id or None,
             title=title or None,
             workdir=workdir or None,
+            project_id=project_id,
             idempotency_key=idempotency_key or None,
             wait_seconds=wait_seconds,
+            callback_conversation_id=callback_conversation_id or None,
             progress_callback=(ctx.report_progress if ctx is not None else None),
         )
         replay = " [replayed]" if res.get("replayed") else ""
@@ -906,6 +945,52 @@ async def hermes_job_status(
 
 
 @mcp.tool(
+    name="hermes_wait_job",
+    title="Wait in Background for Hermes Job Settlement",
+    description=(
+        "Wait asynchronously in the background (up to 3600s, default 1800s) over the live Hermes Gateway "
+        "WebSocket until a dispatched Hermes job reaches a terminal state (completed/failed/cancelled) or "
+        "pauses at awaiting_input (clarify/approval prompt). Configured with background='always' in Antigravity "
+        "so your chat stays responsive and wakes automatically the instant Hermes finishes or needs input — "
+        "no polling loops or schedule timers required."
+    ),
+    annotations=_RO_ANNOTATIONS,
+    meta=SHARED_TOOL_META,
+)
+async def hermes_wait_job(
+    job_id: str,
+    max_wait_seconds: int = 1800,
+    tail_chars: int = 4000,
+    ctx: Context | None = None,
+) -> CallToolResult:
+    try:
+        res = await hermes_gateway_ws.wait_for_job(
+            job_id=job_id,
+            max_wait_seconds=max_wait_seconds,
+            tail_chars=tail_chars,
+            progress_callback=(ctx.report_progress if ctx is not None else None),
+        )
+        waited = f" | waited={res['waited_seconds']}s" if res.get("waited_seconds") is not None else ""
+        reconn = f" | reconnects={res['reconnects']}" if res.get("reconnects") else ""
+        timed = " [timed_out]" if res.get("timed_out") else ""
+        lines = [
+            f"Job {res['job_id']}{timed} | profile='{res['profile']}' | session={res['session_id']} "
+            f"| status={res['status']} | turns={res['turn_count']}{waited}{reconn}"
+        ]
+        if res.get("pending_prompt"):
+            lines.extend(_format_pending_prompt_lines(res["pending_prompt"]))
+        lines.extend(_format_activity_lines(res))
+        if res.get("error"):
+            lines.append(f"Error: {res['error']}")
+        if res.get("output_tail"):
+            lines.append("")
+            lines.append(res["output_tail"])
+        return _ok("\n".join(lines), res)
+    except Exception as exc:
+        return _err(str(exc))
+
+
+@mcp.tool(
     name="hermes_reply",
     title="Reply or Relay Approval to Hermes Job",
     description=(
@@ -919,6 +1004,7 @@ async def hermes_reply(
     job_id: str,
     message: str,
     wait_seconds: int = 0,
+    callback_conversation_id: str = "",
     ctx: Context | None = None,
 ) -> CallToolResult:
     try:
@@ -926,6 +1012,7 @@ async def hermes_reply(
             job_id=job_id,
             message=message,
             wait_seconds=wait_seconds,
+            callback_conversation_id=callback_conversation_id or None,
             progress_callback=(ctx.report_progress if ctx is not None else None),
         )
         lines = [

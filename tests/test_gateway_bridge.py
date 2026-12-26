@@ -20,6 +20,7 @@ for p in (str(SCRIPTS_DIR), str(SERVER_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+import hermes_core  # noqa: E402
 import hermes_gateway_pipe  # noqa: E402
 import hermes_gateway_ws  # noqa: E402
 import hermes_jobs  # noqa: E402
@@ -123,6 +124,11 @@ class MockCanonicalGateway:
                     "execution_generation": 1,
                     "info": self.sessions[sid]["info"],
                 }
+                await ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}))
+
+            elif method == "session.mutate":
+                result = {"session_id": params["session_id"], "operation": params["operation"],
+                          "archived": params["payload"]["archived"], "revision": params["expected_revision"] + 1}
                 await ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}))
 
             elif method == "session.resume":
@@ -450,6 +456,120 @@ class TestCanonicalWSBridgeEndToEnd(unittest.IsolatedAsyncioTestCase):
         await self.gw.stop()
         self._tmp.cleanup()
 
+    def test_project_migration_preserves_existing_jobs(self):
+        path = self.plugin_root / 'data' / 'jobs.db'
+        job, _ = self.store.create_job(profile='default', session_id='legacy', admission_id=None,
+                                       request_fingerprint='original')
+        db = sqlite3.connect(path)
+        try:
+            db.execute('ALTER TABLE jobs DROP COLUMN project_id')
+            db.commit()
+            for _ in range(2):
+                hermes_jobs.JobStore(path)
+                row = db.execute('SELECT request_fingerprint, project_id FROM jobs WHERE job_id=?',
+                                 (job['job_id'],)).fetchone()
+                self.assertEqual(row, ('original', None))
+        finally:
+            db.close()
+
+    def projects(self):
+        db = sqlite3.connect(self.hermes_home / "projects.db")
+        with db:
+            db.executescript("""
+                CREATE TABLE projects(id TEXT, slug TEXT, primary_path TEXT, archived INTEGER);
+                CREATE TABLE project_folders(project_id TEXT, path TEXT);
+                INSERT INTO projects VALUES ('p_a','outer','fallback',NULL),('p_b','inner',NULL,0),('p_c','old',NULL,1);
+                INSERT INTO project_folders VALUES ('p_a','foo'),('p_b','foo/sub/'),('p_c','foo/sub/old');
+            """)
+        db.close()
+
+    def test_project_resolution(self):
+        def resolve(path, project=None):
+            return hermes_core.resolve_project_for_workdir(path, project, hermes_home=self.hermes_home)
+        self.assertIsNone(resolve('foo'))
+        with self.assertRaises(ValueError):
+            resolve(None, 'unknown')
+        self.assertFalse((self.hermes_home / 'projects.db').exists())
+        self.projects()
+        self.assertEqual(resolve('foo/'), 'p_a')
+        self.assertIsNone(resolve('foobar/sub'))
+        self.assertEqual(resolve('fallback/test'), 'p_a')
+        self.assertEqual(resolve('foo/sub/old/x'), 'p_b')
+        if os.name == 'nt':
+            self.assertEqual(resolve(r'FOO\Sub\OLD\x'), 'p_b')
+        self.assertEqual(resolve('foo', 'InNeR'), 'p_b')
+        self.assertEqual(resolve('foo/sub', 'p_a'), 'p_a')
+        for key in ('p_c', 'old', 'p_A', 'missing'):
+            with self.assertRaises(ValueError):
+                resolve('foo', key)
+
+    async def test_project_dispatch_and_replay(self):
+        self.projects()
+        args = dict(prompt='project test', workdir='foo/sub', wait_seconds=5, hermes_home=self.hermes_home,
+                    job_store=self.store, ticket_factory=self.gw.ticket_grant, idempotency_key='project')
+        result = await hermes_gateway_ws.dispatch_job(**args)
+        self.assertEqual(result['project_id'], 'p_b')
+        self.assertTrue((await hermes_gateway_ws.dispatch_job(**args, project_id='INNER'))['replayed'])
+        with self.assertRaises(hermes_jobs.JobStoreError):
+            await hermes_gateway_ws.dispatch_job(**args, project_id='outer')
+        args['idempotency_key'] = 'override'
+        await hermes_gateway_ws.dispatch_job(**args, project_id='outer')
+        self.assertEqual([p['project_id'] for m, p in self.gw.received_rpcs if m == 'session.create'], ['p_b', 'p_a'])
+
+    def session_fixture(self):
+        db = sqlite3.connect(self.hermes_home / 'state.db')
+        with db:
+            db.executescript("""
+                CREATE TABLE sessions(id TEXT PRIMARY KEY, title TEXT, source TEXT, cwd TEXT, project_id TEXT,
+                    ended_at REAL, pinned INTEGER, input_tokens INTEGER, cache_read_tokens INTEGER,
+                    last_activity_at REAL, compression_failure_error TEXT, archived INTEGER, runtime_revision INTEGER);
+                CREATE TABLE messages(session_id TEXT, content TEXT, compacted INTEGER);
+                INSERT INTO sessions(id, archived, ended_at, runtime_revision) VALUES
+                    ('s1',0,NULL,5),('s2',NULL,NULL,7),('s3',1,NULL,8),('s4',0,9,1),('empty',0,NULL,2);
+                UPDATE sessions SET pinned=1, title='sk-abcdefghijklmnopqrstuvwx',
+                    compression_failure_error='Bearer abcdefghijklmnopqrstuvwx' WHERE id='s1';
+                INSERT INTO messages VALUES ('s2','private',0),('s2',NULL,NULL),('s2',zeroblob(8000),1),
+                    ('s4',zeroblob(4000),0),('s3',zeroblob(5000),0);
+            """)
+            db.execute('INSERT INTO messages VALUES (?, ?, NULL)', ('s1', 'é' * 512))
+        db.close()
+
+    def test_hygiene(self):
+        self.session_fixture()
+        args = dict(hermes_home=self.hermes_home, min_active_messages=2, min_active_kb=1)
+        rows = hermes_core.session_hygiene(**args)['sessions']
+        self.assertEqual([r['session_id'] for r in rows], ['s1','s2','empty'])
+        self.assertEqual([r['needs_rollover'] for r in rows], [True,True,False])
+        self.assertEqual(rows[0]['active_kb'], 1)
+        self.assertTrue(rows[0]['pinned'])
+        self.assertEqual(rows[1]['compacted_messages'], 1)
+        self.assertNotIn('private', str(rows))
+        self.assertNotIn('abcdefghijklmnop', str(rows))
+        ended = hermes_core.session_hygiene(**args, include_ended=True, limit=1)['sessions']
+        self.assertEqual([r['session_id'] for r in ended], ['s4'])
+        self.assertEqual(ended[0]['status'], 'ended')
+
+    async def test_archive_exact_id_only(self):
+        self.session_fixture()
+        args = dict(hermes_home=self.hermes_home, ticket_factory=self.gw.ticket_grant)
+        for invalid in ('s', '', 'unknown'):
+            with self.assertRaises(ValueError):
+                await hermes_gateway_ws.archive_session(invalid, **args)
+        self.assertFalse(self.gw.received_rpcs)
+        self.assertFalse((await hermes_gateway_ws.archive_session('s3', **args))['changed'])
+        self.assertFalse(self.gw.received_rpcs)
+        for sid, flag, rev in [('s1', True, 5), ('s3', False, 8)]:
+            result = await hermes_gateway_ws.archive_session(sid, archived=flag, **args)
+            self.assertIs(result['archived'], flag)
+            method, params = self.gw.received_rpcs[-1]
+            self.assertEqual(method, 'session.mutate')
+            self.assertEqual(params['session_id'], sid)
+            self.assertEqual(params['operation'], 'archive')
+            self.assertEqual(params['expected_revision'], rev)
+            self.assertTrue(params['request_id'])
+            self.assertEqual(params['payload'], {'archived': flag})
+        self.assertEqual(len(self.gw.received_rpcs), 2)
+
     async def test_dispatch_complete_redacts_secrets_and_never_uses_yolo(self) -> None:
         res = await hermes_gateway_ws.dispatch_job(
             prompt="Run unit tests",
@@ -475,6 +595,7 @@ class TestCanonicalWSBridgeEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(create_calls), 1)
         self.assertIs(create_calls[0]["yolo"], False)
         self.assertEqual(create_calls[0]["source"], "gui")
+        self.assertNotIn('project_id', create_calls[0])
         detach_calls = [p for m, p in self.gw.received_rpcs if m == "session.detach"]
         self.assertTrue(detach_calls)
         self.assertNotIn("end_reason", detach_calls[0])

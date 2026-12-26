@@ -12,7 +12,6 @@ import asyncio
 import inspect
 import json
 import pathlib
-import re
 import sqlite3
 import time
 import uuid
@@ -33,11 +32,7 @@ MAX_PROMPT_CHARS = 65_536
 NOT_SHOWN_CODE = 4404
 
 _WINDOW_ONLY_REQUESTS = frozenset({"preview.read", "preview.act", "terminal.read", "window.read", "tour"})
-_SECRET_PATTERNS = (
-    re.compile(r"hermes-gateway-ticket\.[A-Za-z0-9_-]+"),
-    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,})\b"),
-    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}"),
-)
+redact_text = hermes_core.redact_text
 
 
 class GatewayBridgeError(RuntimeError):
@@ -47,15 +42,6 @@ class GatewayBridgeError(RuntimeError):
         super().__init__(message)
         self.code = code
         self.details = details or {}
-
-
-def redact_text(text: str | None) -> str:
-    if not text:
-        return ""
-    out = str(text)
-    for pat in _SECRET_PATTERNS:
-        out = pat.sub("<REDACTED>", out)
-    return out
 
 
 def _sanitize_prompt_entry(prompt: dict[str, Any], *, fallback_gen: int | None = None) -> dict[str, Any]:
@@ -466,6 +452,9 @@ async def _poll_or_wait(
     wait_seconds: float,
     initial_snapshot: dict[str, Any] | None = None,
     progress_callback: ProgressCallback | None = None,
+    poll_interval: float = 1.5,
+    on_heartbeat: Callable[[], None] | None = None,
+    raise_on_disconnect: bool = False,
 ) -> tuple[str, str, dict[str, Any] | None, dict[str, Any] | None, str | None, int | None, dict[str, Any] | None]:
     """Wait up to `wait_seconds` for `awaiting_input` or terminal settlement.
 
@@ -546,12 +535,16 @@ async def _poll_or_wait(
 
     await _emit_progress(f"Hermes job {status}...", force=True)
 
+    step_interval = max(0.2, min(60.0, float(poll_interval or 1.5)))
     while time.monotonic() < deadline:
         rem = deadline - time.monotonic()
-        poll_slice = min(rem, 1.5)
+        poll_slice = min(rem, step_interval)
         try:
             ev = await asyncio.wait_for(client.events.get(), timeout=poll_slice)
         except asyncio.TimeoutError:
+            if on_heartbeat is not None:
+                with suppress(Exception):
+                    on_heartbeat()
             status, output, pending, usage, error, gen = await _check_once()
             if status in hermes_jobs.TERMINAL_STATUSES or status == "awaiting_input":
                 await _emit_progress(f"Hermes job {status}", force=True)
@@ -565,6 +558,8 @@ async def _poll_or_wait(
             continue
 
         if ev is None:
+            if raise_on_disconnect:
+                raise GatewayBridgeError("gateway_disconnected", "Gateway WebSocket disconnected while waiting")
             break
         if ev.get("kind") == "server_request":
             frame = ev.get("frame") or {}
@@ -632,8 +627,10 @@ def _format_job_view(job: dict[str, Any], *, tail_chars: int = 4000, extra: dict
         "status": job["status"],
         "title": job.get("title"),
         "workdir": job.get("workdir"),
+        "project_id": job.get("project_id"),
         "turn_count": job.get("turn_count", 1),
         "execution_generation": job.get("execution_generation"),
+        "callback_conversation_id": job.get("callback_conversation_id"),
         "pending_prompt": job.get("pending_prompt"),
         "output_tail": tail,
         "output_clipped": clipped,
@@ -649,6 +646,30 @@ def _format_job_view(job: dict[str, Any], *, tail_chars: int = 4000, extra: dict
     return view
 
 
+async def archive_session(session_id: str, archived: bool = True, profile: str = "", *,
+                          hermes_home=None, plugin_root=None, ticket_factory=None, ws_connect=None) -> dict[str, Any]:
+    """Canonical /api/ws uses session.mutate, not the standalone TUI session.archive.
+
+    The CLI archive command targets bulk filters, so never retry via CLI or direct SQL.
+    """
+    hermes_gateway_pipe.assert_not_teammate_worker()
+    root_home = hermes_core.get_hermes_home(hermes_home, plugin_root)
+    name, directory = hermes_core.resolve_profile(profile or None, root_home, plugin_root)
+    current, revision = hermes_core.session_archive_state(directory, session_id)
+    if current != archived:
+        async with open_canonical_ws(
+            root_home, name, ticket_factory=ticket_factory, ws_connect=ws_connect
+        ) as (client, _):
+            result = await client.rpc(
+                'session.mutate', session_id=session_id, operation='archive', request_id=uuid.uuid4().hex,
+                expected_revision=revision, payload={'archived': archived},
+            )
+            if (result.get('session_id') != session_id or result.get('operation') != 'archive'
+                    or result.get('archived') is not archived):
+                raise GatewayBridgeError('archive_unconfirmed', 'Gateway did not confirm the requested archive state')
+    return {'profile': name, 'session_id': session_id, 'archived': archived, 'changed': current != archived}
+
+
 async def dispatch_job(
     *,
     prompt: str,
@@ -656,8 +677,10 @@ async def dispatch_job(
     session_id: str | None = None,
     title: str | None = None,
     workdir: str | None = None,
+    project_id: str = "",
     idempotency_key: str | None = None,
     wait_seconds: int | float = 0,
+    callback_conversation_id: str | None = None,
     hermes_home: pathlib.Path | None = None,
     plugin_root: pathlib.Path | None = None,
     job_store: hermes_jobs.JobStore | None = None,
@@ -685,12 +708,16 @@ async def dispatch_job(
     req_title = title.strip()[:200] if isinstance(title, str) and title.strip() else None
     req_cwd = workdir.strip() if isinstance(workdir, str) and workdir.strip() else None
 
+    effective_project_id = hermes_core.resolve_project_for_workdir(
+        req_cwd, project_id, resolved_profile, root_home, plugin_root
+    )
     fingerprint = hermes_jobs.canonical_fingerprint(
         profile=resolved_profile,
         prompt=prompt,
         session_id=req_sid,
         title=req_title,
         workdir=req_cwd,
+        project_id=effective_project_id,
     )
 
     # 1. Check idempotency BEFORE touching the gateway (dedup mobile retries immediately).
@@ -734,6 +761,7 @@ async def dispatch_job(
                     "session.create",
                     source="gui",
                     cwd=req_cwd,
+                    project_id=effective_project_id,
                     title=req_title,
                     yolo=False,
                 )
@@ -764,7 +792,9 @@ async def dispatch_job(
                 idempotency_key=idem,
                 title=req_title or (snap.get("info") or {}).get("title"),
                 workdir=req_cwd or (snap.get("info") or {}).get("cwd"),
+                project_id=effective_project_id,
                 execution_generation=gen,
+                callback_conversation_id=callback_conversation_id,
             )
 
             last_activity: dict[str, Any] | None = None
@@ -790,6 +820,8 @@ async def dispatch_job(
                     usage=usage,
                     error=error,
                 )
+                if job.get("status") in hermes_jobs.TERMINAL_STATUSES or job.get("status") == "awaiting_input":
+                    store.mark_notified(job["job_id"], hermes_jobs.event_signature(job))
             extra_fields: dict[str, Any] = {"replayed": replayed, "gateway_pid": grant.pid}
             if last_activity is not None:
                 extra_fields["last_activity"] = last_activity
@@ -858,6 +890,8 @@ async def get_job_status(
                 error=error,
                 clear_error=(error is None and status != "failed"),
             )
+            if updated.get("status") in hermes_jobs.TERMINAL_STATUSES or updated.get("status") == "awaiting_input":
+                store.mark_notified(job_id, hermes_jobs.event_signature(updated))
             extra_fields: dict[str, Any] = {"gateway_pid": grant.pid}
             if last_activity is not None:
                 extra_fields["last_activity"] = last_activity
@@ -871,12 +905,158 @@ async def get_job_status(
                 await _safe_detach(client, job["session_id"], sub_id)
 
 
+async def wait_for_job(
+    *,
+    job_id: str,
+    max_wait_seconds: int | float = 1800,
+    tail_chars: int = 4000,
+    poll_interval: float = 15.0,
+    reconnect_backoff: float = 2.0,
+    max_consecutive_errors: int = 5,
+    hermes_home: pathlib.Path | None = None,
+    plugin_root: pathlib.Path | None = None,
+    job_store: hermes_jobs.JobStore | None = None,
+    ticket_factory: Any = None,
+    ws_connect: Any = None,
+    progress_callback: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    """Event-driven background waiter for a Hermes job (zero polling loops / timers).
+
+    Holds a WebSocket subscription to the live Hermes Gateway until the job settles
+    (`completed`, `failed`, `cancelled`) or pauses at `awaiting_input` (`clarify` or
+    `approval`), automatically reconnecting on transient socket drops and maintaining
+    a `waiter_until` lease so the companion sidecar never sends duplicate pushes.
+    """
+    store = job_store or hermes_jobs.JobStore(plugin_root=plugin_root)
+    job = store.get(job_id)
+    if job is None:
+        raise GatewayBridgeError("unknown_job", f"Unknown Hermes job_id '{job_id}'.")
+
+    bounded_wait = max(1.0, min(3600.0, float(max_wait_seconds or 1800)))
+    step = max(0.2, min(60.0, float(poll_interval or 15.0)))
+    lease_window = max(30.0, step * 3.0)
+    if job["status"] in hermes_jobs.TERMINAL_STATUSES:
+        store.mark_notified(job_id, hermes_jobs.event_signature(job))
+        return _format_job_view(job, tail_chars=tail_chars, extra={"waited_seconds": 0.0, "reconnects": 0})
+
+    root_home = hermes_core.get_hermes_home(hermes_home, plugin_root)
+    resolved_profile, profile_dir = hermes_core.resolve_profile(job["profile"], root_home, plugin_root)
+    started_mono = time.monotonic()
+    deadline = started_mono + bounded_wait
+    reconnects = 0
+    consecutive_errors = 0
+    last_activity: dict[str, Any] | None = None
+    last_pid: int | None = None
+
+    def _bump_lease() -> None:
+        store.set_waiter_lease(job_id, time.time() + lease_window)
+
+    _bump_lease()
+    try:
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                latest = store.get(job_id) or job
+                extra: dict[str, Any] = {
+                    "waited_seconds": round(time.monotonic() - started_mono, 1),
+                    "reconnects": reconnects,
+                    "timed_out": True,
+                }
+                if last_pid is not None:
+                    extra["gateway_pid"] = last_pid
+                if last_activity is not None:
+                    extra["last_activity"] = last_activity
+                if latest.get("status") in hermes_jobs.ACTIVE_STATUSES:
+                    active_tm = _active_teammate_runs(profile_dir)
+                    if active_tm:
+                        extra["active_teammates"] = active_tm
+                return _format_job_view(latest, tail_chars=tail_chars, extra=extra)
+
+            sub_id: str | None = None
+            try:
+                async with open_canonical_ws(
+                    root_home, resolved_profile, ticket_factory=ticket_factory, ws_connect=ws_connect
+                ) as (client, grant):
+                    last_pid = grant.pid
+                    consecutive_errors = 0
+                    try:
+                        snap = await client.rpc("session.resume", session_id=job["session_id"], omit_messages=True)
+                        sub_id = snap.get("subscription_id")
+                        cur = store.get(job_id) or job
+                        status, output, pending, usage, error, latest_gen, last_activity = await _poll_or_wait(
+                            client,
+                            job["session_id"],
+                            cur.get("admission_id"),
+                            wait_seconds=max(0.0, deadline - time.monotonic()),
+                            initial_snapshot=snap,
+                            progress_callback=progress_callback,
+                            poll_interval=step,
+                            on_heartbeat=_bump_lease,
+                            raise_on_disconnect=True,
+                        )
+                        turn_min_ts = float(cur.get("turn_started_at") or cur.get("created_at") or 0.0) - 2.0
+                        if not output and status in hermes_jobs.TERMINAL_STATUSES:
+                            output = _last_assistant_from_state_db(profile_dir, job["session_id"], min_timestamp=turn_min_ts)
+                        updated = store.update_job(
+                            job_id,
+                            status=status,
+                            execution_generation=latest_gen,
+                            pending_prompt=pending,
+                            clear_pending=(pending is None),
+                            last_output=output or None,
+                            clear_output=(status in ("queued", "running") and not output),
+                            usage=usage,
+                            error=error,
+                            clear_error=(error is None and status != "failed"),
+                        )
+                        if status in hermes_jobs.TERMINAL_STATUSES or status == "awaiting_input":
+                            store.mark_notified(job_id, hermes_jobs.event_signature(updated))
+                            extra = {
+                                "gateway_pid": grant.pid,
+                                "waited_seconds": round(time.monotonic() - started_mono, 1),
+                                "reconnects": reconnects,
+                                "timed_out": False,
+                            }
+                            if last_activity is not None:
+                                extra["last_activity"] = last_activity
+                            return _format_job_view(updated, tail_chars=tail_chars, extra=extra)
+                    finally:
+                        if sub_id:
+                            await _safe_detach(client, job["session_id"], sub_id)
+            except asyncio.CancelledError:
+                raise
+            except GatewayBridgeError as exc:
+                consecutive_errors += 1
+                reconnects += 1
+                if consecutive_errors >= max(1, int(max_consecutive_errors)):
+                    raise GatewayBridgeError(
+                        exc.code,
+                        f"Lost connection to Hermes Gateway after {consecutive_errors} attempt(s): {exc}",
+                        details={"job_id": job_id, "reconnects": reconnects},
+                    ) from exc
+                delay = min(15.0, float(reconnect_backoff) * (2 ** (consecutive_errors - 1)), max(0.0, deadline - time.monotonic()))
+                if progress_callback is not None:
+                    with suppress(Exception):
+                        await progress_callback(
+                            round(time.monotonic() - started_mono, 1),
+                            bounded_wait,
+                            f"Reconnecting to Hermes Gateway (attempt {consecutive_errors})...",
+                        )
+                _bump_lease()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+    finally:
+        with suppress(Exception):
+            store.set_waiter_lease(job_id, None)
+
+
 async def reply_to_job(
     *,
     job_id: str,
     message: str,
     wait_seconds: int | float = 0,
     tail_chars: int = 4000,
+    callback_conversation_id: str | None = None,
     hermes_home: pathlib.Path | None = None,
     plugin_root: pathlib.Path | None = None,
     job_store: hermes_jobs.JobStore | None = None,
@@ -953,6 +1133,8 @@ async def reply_to_job(
                     clear_pending=True,
                     clear_output=True,
                     clear_error=True,
+                    clear_notified=True,
+                    callback_conversation_id=callback_conversation_id,
                 )
             elif snap.get("running") or snap.get("pending"):
                 raise GatewayBridgeError(
@@ -980,6 +1162,8 @@ async def reply_to_job(
                     clear_pending=True,
                     clear_output=True,
                     clear_error=True,
+                    clear_notified=True,
+                    callback_conversation_id=callback_conversation_id,
                     increment_turn=True,
                 )
 
@@ -1007,6 +1191,8 @@ async def reply_to_job(
                     usage=usage,
                     error=error,
                 )
+                if job.get("status") in hermes_jobs.TERMINAL_STATUSES or job.get("status") == "awaiting_input":
+                    store.mark_notified(job_id, hermes_jobs.event_signature(job))
             extra_fields: dict[str, Any] = {"reply_mode": reply_mode, "gateway_pid": grant.pid}
             if last_activity is not None:
                 extra_fields["last_activity"] = last_activity

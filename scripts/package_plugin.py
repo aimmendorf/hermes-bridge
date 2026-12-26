@@ -32,6 +32,7 @@ PORTABLE_TOP_ITEMS = [
     "assets",
     "scripts",
     "server",
+    "sidecars",
     "skills",
     "ui",
 ]
@@ -47,6 +48,7 @@ EXCLUDED_NAMES = {
     "bridge_state.json",
     "imported_data",
     "dist",
+    "sidecar.json",
 }
 
 

@@ -337,8 +337,13 @@ class TestHermesPortableBackup(unittest.TestCase):
             return tools, resources
 
         tools, resources = asyncio.run(_inspect())
-        self.assertEqual(len(tools), 20)
+        self.assertEqual(len(tools), 23)
         by_name = {t.name: t for t in tools}
+        self.assertTrue(by_name['hermes_session_hygiene'].annotations.read_only_hint)
+        archive = by_name['hermes_archive_session'].annotations
+        self.assertFalse(archive.read_only_hint)
+        self.assertFalse(archive.destructive_hint)
+        self.assertTrue(archive.idempotent_hint)
         for name, tool in by_name.items():
             self.assertIsNotNone(tool.annotations, f"Missing ToolAnnotations on {name}")
         for ro_name in (
@@ -352,6 +357,7 @@ class TestHermesPortableBackup(unittest.TestCase):
             "hermes_inspect_backup",
             "hermes_runtime_status",
             "hermes_job_status",
+            "hermes_wait_job",
         ):
             self.assertTrue(by_name[ro_name].annotations.read_only_hint, f"{ro_name} should be read_only_hint=True")
         self.assertTrue(by_name["hermes_update_memory"].annotations.destructive_hint)

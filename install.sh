@@ -86,7 +86,7 @@ echo "==> Installing Hermes Agent Antigravity plugin to: ${DEST_DIR}"
 mkdir -p "${DEST_DIR}"
 
 if [[ "${SCRIPT_DIR}" != "${DEST_DIR}" ]]; then
-  for item in plugin.json README.md requirements.txt install.sh install.ps1 assets scripts server skills ui; do
+  for item in plugin.json README.md requirements.txt install.sh install.ps1 assets scripts server sidecars skills ui; do
     if [[ -e "${SCRIPT_DIR}/${item}" ]]; then
       rm -rf "${DEST_DIR}/${item}"
       cp -R "${SCRIPT_DIR}/${item}" "${DEST_DIR}/${item}"
@@ -115,13 +115,19 @@ else
   "${PYTHON_BIN}" -m pip install -r "${DEST_DIR}/requirements.txt"
 fi
 
-# 2. Generate OS-specific mcp_config.json and hooks.json
+# 2. Generate OS-specific mcp_config.json, hooks.json, and sidecar.json
 cat > "${DEST_DIR}/mcp_config.json" <<EOF
 {
   "mcpServers": {
     "hub": {
       "command": "${PYTHON_BIN}",
       "args": ["\${PLUGIN_ROOT}/server/hermes_mcp.py"],
+      "timeoutSeconds": 3600,
+      "tools": {
+        "hermes_wait_job": {
+          "background": "always"
+        }
+      },
       "env": {
         "PYTHONIOENCODING": "utf-8"
       }
@@ -140,6 +146,41 @@ cat > "${DEST_DIR}/hooks.json" <<EOF
         "timeout": 10
       }
     ]
+  },
+  "hermes-bridge-events": {
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_hermes_hub_hermes_dispatch|mcp_hermes_hub_hermes_reply|hermes_dispatch|hermes_reply",
+        "hooks": [
+          {
+            "type": "command",
+            "command": ".venv/bin/python scripts/bridge_hooks.py pre-tool-use",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": ".venv/bin/python scripts/bridge_hooks.py pre-invocation",
+        "timeout": 5
+      }
+    ]
+  }
+}
+EOF
+
+mkdir -p "${DEST_DIR}/sidecars/hermes-events"
+cat > "${DEST_DIR}/sidecars/hermes-events/sidecar.json" <<EOF
+{
+  "display_name": "Hermes Bridge Events",
+  "description": "Bidirectional event-driven push bridge between the local Hermes Gateway and Antigravity via agentapi.",
+  "command": "${PYTHON_BIN}",
+  "args": ["run_sidecar.py"],
+  "restart_policy": "on-failure",
+  "env": {
+    "PYTHONIOENCODING": "utf-8"
   }
 }
 EOF

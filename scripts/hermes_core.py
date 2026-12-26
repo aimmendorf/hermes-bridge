@@ -17,7 +17,7 @@ import sqlite3
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from typing import Any
 
@@ -577,6 +577,99 @@ def _open_ro_sqlite(db_path: pathlib.Path) -> sqlite3.Connection:
     conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+_SECRET_PATTERNS = (
+    re.compile(r"hermes-gateway-ticket\.[A-Za-z0-9_-]+"),
+    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,})\b"),
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+"),
+    re.compile(r'''(?i)\b(?:\w*token|\w*api[_-]?key|password|secret)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)'''),
+)
+
+
+def redact_text(text: str | None) -> str:
+    out = str(text or "")
+    for pattern in _SECRET_PATTERNS:
+        out = pattern.sub("<REDACTED>", out)
+    return out
+
+
+def resolve_project_for_workdir(workdir, project_id=None, profile=None, hermes_home=None, plugin_root=None):
+    """Resolve an explicit active project or the deepest enclosing registered folder."""
+    if not project_id and not workdir:
+        return None
+    _, directory = resolve_profile(profile, hermes_home, plugin_root)
+    path = directory / "projects.db"
+    if not path.is_file():
+        if project_id:
+            raise ValueError("No projects database for the selected profile")
+        return None
+    with closing(_open_ro_sqlite(path)) as db:
+        if project_id:
+            rows = db.execute("SELECT id, slug FROM projects WHERE COALESCE(archived, 0)=0").fetchall()
+            for row in rows:
+                if row['id'] == project_id:
+                    return project_id
+            ids = [r['id'] for r in rows if (r['slug'] or '').casefold() == project_id.casefold()]
+            if len(ids) != 1:
+                raise ValueError("Unknown, archived or ambiguous project ID or slug")
+            return ids[0]
+        cwd = pathlib.Path(workdir).expanduser().resolve()
+        best, depth = None, -1
+        for pid, folder in db.execute("""
+            SELECT p.id, f.path FROM project_folders f JOIN projects p ON p.id=f.project_id
+            WHERE COALESCE(p.archived, 0)=0
+            UNION ALL SELECT id, primary_path FROM projects WHERE COALESCE(archived, 0)=0
+        """):
+            if folder:
+                # Native Windows paths compare whole components case-insensitively.
+                parent = pathlib.Path(folder).expanduser().resolve()
+                if len(parent.parts) > depth and cwd.is_relative_to(parent):
+                    best, depth = pid, len(parent.parts)
+        return best
+
+
+def session_hygiene(profile="", min_active_messages=100, min_active_kb=250, include_ended=False,
+                    limit=25, hermes_home=None, plugin_root=None):
+    """Measure active UTF-8 bytes inside SQLite; never return message bodies."""
+    name, directory = resolve_profile(profile or None, hermes_home, plugin_root)
+    with closing(_open_ro_sqlite(directory / "state.db")) as db:
+        rows = db.execute("""
+            SELECT s.id AS session_id, s.title, s.source, s.cwd, s.project_id,
+                   CASE WHEN s.ended_at IS NULL THEN 'open' ELSE 'ended' END AS status,
+                   s.pinned, s.input_tokens, s.cache_read_tokens, s.last_activity_at,
+                   s.compression_failure_error,
+                   COUNT(m.session_id) FILTER (WHERE COALESCE(m.compacted,0)=0) AS active_messages,
+                   COUNT(m.session_id) FILTER (WHERE m.compacted<>0) AS compacted_messages,
+                   COALESCE(SUM(length(CAST(m.content AS BLOB))) FILTER (
+                       WHERE COALESCE(m.compacted,0)=0), 0) / 1024.0 AS active_kb
+            FROM sessions s LEFT JOIN messages m ON m.session_id=s.id
+            WHERE COALESCE(s.archived,0)=0 AND (? OR s.ended_at IS NULL)
+            GROUP BY s.id ORDER BY active_kb DESC, s.id LIMIT ?
+        """, (include_ended, max(0, limit))).fetchall()
+    sessions = []
+    for row in rows:
+        item = dict(row)
+        for field in ('title', 'compression_failure_error', 'source', 'cwd'):
+            if item[field]:
+                item[field] = redact_text(item[field])
+        item['pinned'] = bool(item['pinned'])
+        item['needs_rollover'] = (item['active_messages'] >= min_active_messages or
+                                  item['active_kb'] >= min_active_kb)
+        sessions.append(item)
+    return {'profile': name, 'sessions': sessions}
+
+
+def session_archive_state(directory: pathlib.Path, session_id: str) -> tuple[bool, int]:
+    """Require one exact ID and capture its optimistic concurrency guard."""
+    if not session_id.strip() or session_id != session_id.strip():
+        raise ValueError('An exact session ID is required')
+    with closing(_open_ro_sqlite(directory / 'state.db')) as db:
+        rows = db.execute('SELECT archived, runtime_revision FROM sessions WHERE id=? COLLATE BINARY',
+                          (session_id,)).fetchall()
+    if len(rows) != 1:
+        raise ValueError('Unknown or ambiguous session ID; supply the full ID')
+    return bool(rows[0]['archived']), int(rows[0]['runtime_revision'] or 0)
 
 
 def _sanitize_fts_query(query: str) -> str:
@@ -1228,7 +1321,8 @@ def build_agents_rule_markdown(ctx: dict[str, Any], *, inline_soul: bool = False
         f"## Antigravity Runtime Bridge (Active Profile: `{profile}`)",
         "",
         f"- **Hermes Home ({source_mode}):** {source_note}",
-        "- **Live Tools (`hermes_hub` MCP):** Use `hermes_get_context`, `hermes_update_memory`, `hermes_search_sessions`, `hermes_get_session`, `hermes_list_skills`, `hermes_read_skill`, `hermes_save_skill`, `hermes_switch_profile`, `hermes_inspect_boards`, `hermes_inspect_backup`, `hermes_import_backup`, `hermes_export_backup`, `hermes_dashboard`, `hermes_runtime_status`, `hermes_dispatch`, `hermes_job_status`, `hermes_reply`, and `hermes_job_cancel` instead of hand-editing Hermes files or opening `state.db` directly.",
+        "- Use `hermes_session_hygiene` to rank unarchived sessions by active KB. On request, use `hermes_archive_session` with an exact session ID to soft-archive or restore (`archived=false`) via canonical WS.",
+        "- **Live Tools (`hermes_hub` MCP):** Use `hermes_get_context`, `hermes_update_memory`, `hermes_search_sessions`, `hermes_get_session`, `hermes_list_skills`, `hermes_read_skill`, `hermes_save_skill`, `hermes_switch_profile`, `hermes_inspect_boards`, `hermes_inspect_backup`, `hermes_import_backup`, `hermes_export_backup`, `hermes_dashboard`, `hermes_runtime_status`, `hermes_dispatch`, `hermes_wait_job`, `hermes_job_status`, `hermes_reply`, and `hermes_job_cancel` instead of hand-editing Hermes files or opening `state.db` directly.",
         "- **Memory Caps & Format:** Hermes stores `MEMORY.md` (max `2,200` chars) and `USER.md` (max `1,375` chars) as `\\n§\\n`-separated entries. Always use `hermes_update_memory` so character limits and `.lock`/backup discipline are enforced.",
         "- **Subagent Quota Guard:** Antigravity's `invoke_subagent` defaults to `Model: \"inherit\"`. Never fan out subagents by habit—prefer deterministic scripts or one bounded worker with explicit `Model` (`flash` / `flash_lite` when appropriate) to protect the 5-hour usage quota.",
     ]

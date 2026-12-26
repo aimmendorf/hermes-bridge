@@ -26,7 +26,7 @@ Write-Host "==> Installing Hermes Agent Antigravity plugin to: $DestFull"
 New-Item -ItemType Directory -Force -Path $DestFull | Out-Null
 
 if ([System.IO.Path]::GetFullPath($ScriptDir) -ne $DestFull) {
-  $items = @("plugin.json", "README.md", "requirements.txt", "install.sh", "install.ps1", "assets", "scripts", "server", "skills", "ui")
+  $items = @("plugin.json", "README.md", "requirements.txt", "install.sh", "install.ps1", "assets", "scripts", "server", "sidecars", "skills", "ui")
   foreach ($item in $items) {
     $src = Join-Path $ScriptDir $item
     if (Test-Path $src) {
@@ -60,6 +60,12 @@ $mcpJson = @"
     "hub": {
       "command": "$PythonSlash",
       "args": ["`${PLUGIN_ROOT}/server/hermes_mcp.py"],
+      "timeoutSeconds": 3600,
+      "tools": {
+        "hermes_wait_job": {
+          "background": "always"
+        }
+      },
       "env": {
         "PYTHONIOENCODING": "utf-8"
       }
@@ -79,10 +85,47 @@ $hooksJson = @"
         "timeout": 10
       }
     ]
+  },
+  "hermes-bridge-events": {
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_hermes_hub_hermes_dispatch|mcp_hermes_hub_hermes_reply|hermes_dispatch|hermes_reply",
+        "hooks": [
+          {
+            "type": "command",
+            "command": ".venv\\Scripts\\python.exe scripts\\bridge_hooks.py pre-tool-use",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": ".venv\\Scripts\\python.exe scripts\\bridge_hooks.py pre-invocation",
+        "timeout": 5
+      }
+    ]
   }
 }
 "@
 Set-Content -Path (Join-Path $DestFull "hooks.json") -Value $hooksJson -Encoding UTF8
+
+$SidecarDir = Join-Path $DestFull "sidecars\hermes-events"
+New-Item -ItemType Directory -Force -Path $SidecarDir | Out-Null
+$sidecarJson = @"
+{
+  "display_name": "Hermes Bridge Events",
+  "description": "Bidirectional event-driven push bridge between the local Hermes Gateway and Antigravity via agentapi.",
+  "command": "$PythonSlash",
+  "args": ["run_sidecar.py"],
+  "restart_policy": "on-failure",
+  "env": {
+    "PYTHONIOENCODING": "utf-8"
+  }
+}
+"@
+Set-Content -Path (Join-Path $SidecarDir "sidecar.json") -Value $sidecarJson -Encoding UTF8
 
 if ($ImportPath) {
   Write-Host "==> Importing Hermes backup from: $ImportPath"
