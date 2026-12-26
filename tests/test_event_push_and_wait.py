@@ -211,6 +211,138 @@ class TestStage1WaitForJob(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_wait_for_job_wakes_immediately_on_message_complete_event(self) -> None:
+        async def _run() -> None:
+            gw = MockCanonicalGateway()
+            await gw.start()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_p = pathlib.Path(tmp)
+                    home = tmp_p / "hermes"
+                    (home / "memories").mkdir(parents=True)
+                    store = hermes_jobs.JobStore(tmp_p / "jobs.db")
+
+                    gw.next_submit_behavior = "slow_running"
+                    res = await hermes_gateway_ws.dispatch_job(
+                        prompt="Hermes 1.1 message.complete wake test",
+                        profile="default",
+                        wait_seconds=0,
+                        hermes_home=home,
+                        plugin_root=tmp_p,
+                        job_store=store,
+                        ticket_factory=gw.ticket_grant,
+                    )
+                    jid, sid, adm_id = res["job_id"], res["session_id"], res["admission_id"]
+
+                    async def _emit_message_complete() -> None:
+                        await asyncio.sleep(0.15)
+                        gw.sessions[sid]["running"] = False
+                        gw.admissions[adm_id].update(
+                            {
+                                "status": "terminal",
+                                "outcome": "completed",
+                                "result": {"final_response": "Finished via message.complete!"},
+                            }
+                        )
+                        await gw.broadcast_event(
+                            sid, "message.complete", {"text": "Finished via message.complete!", "status": "complete"}
+                        )
+
+                    emitter = asyncio.create_task(_emit_message_complete())
+                    t0 = time.monotonic()
+                    waited = await hermes_gateway_ws.wait_for_job(
+                        job_id=jid,
+                        max_wait_seconds=30,
+                        poll_interval=30.0,
+                        hermes_home=home,
+                        plugin_root=tmp_p,
+                        job_store=store,
+                        ticket_factory=gw.ticket_grant,
+                    )
+                    elapsed = time.monotonic() - t0
+                    await emitter
+
+                    self.assertEqual(waited["status"], "completed")
+                    self.assertFalse(waited["timed_out"])
+                    self.assertLess(elapsed, 2.0)
+                    self.assertIn("Finished via message.complete!", waited["output_tail"])
+            finally:
+                await gw.stop()
+
+        asyncio.run(_run())
+
+    def test_wait_for_job_not_starved_by_continuous_background_events(self) -> None:
+        async def _run() -> None:
+            gw = MockCanonicalGateway()
+            await gw.start()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_p = pathlib.Path(tmp)
+                    home = tmp_p / "hermes"
+                    (home / "memories").mkdir(parents=True)
+                    store = hermes_jobs.JobStore(tmp_p / "jobs.db")
+
+                    gw.next_submit_behavior = "slow_running"
+                    res = await hermes_gateway_ws.dispatch_job(
+                        prompt="Starvation regression test",
+                        profile="default",
+                        wait_seconds=0,
+                        hermes_home=home,
+                        plugin_root=tmp_p,
+                        job_store=store,
+                        ticket_factory=gw.ticket_grant,
+                    )
+                    jid, sid, adm_id = res["job_id"], res["session_id"], res["admission_id"]
+                    stop_noise = asyncio.Event()
+
+                    async def _blast_noise() -> None:
+                        tick = 0
+                        while not stop_noise.is_set():
+                            tick += 1
+                            # Events from other sessions AND non-terminal ticks on this session every 30ms
+                            await gw.broadcast_event("other-session-xyz", "message.delta", {"text": "noise"})
+                            await gw.broadcast_event(sid, "session.usage", {"api_calls": tick})
+                            await asyncio.sleep(0.03)
+
+                    async def _settle_silently() -> None:
+                        await asyncio.sleep(0.25)
+                        gw.sessions[sid]["running"] = False
+                        gw.admissions[adm_id].update(
+                            {
+                                "status": "terminal",
+                                "outcome": "completed",
+                                "result": {"final_response": "Settled under heavy WS noise!"},
+                            }
+                        )
+
+                    noise_task = asyncio.create_task(_blast_noise())
+                    settle_task = asyncio.create_task(_settle_silently())
+                    t0 = time.monotonic()
+                    try:
+                        waited = await hermes_gateway_ws.wait_for_job(
+                            job_id=jid,
+                            max_wait_seconds=10,
+                            poll_interval=0.2,
+                            hermes_home=home,
+                            plugin_root=tmp_p,
+                            job_store=store,
+                            ticket_factory=gw.ticket_grant,
+                        )
+                    finally:
+                        stop_noise.set()
+                        await noise_task
+                        await settle_task
+                    elapsed = time.monotonic() - t0
+
+                    self.assertEqual(waited["status"], "completed")
+                    self.assertFalse(waited["timed_out"])
+                    self.assertLess(elapsed, 2.0)
+                    self.assertIn("Settled under heavy WS noise!", waited["output_tail"])
+            finally:
+                await gw.stop()
+
+        asyncio.run(_run())
+
     def test_jobs_db_v2_to_v3_migration(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = pathlib.Path(tmp) / "jobs.db"

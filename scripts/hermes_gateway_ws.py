@@ -536,25 +536,44 @@ async def _poll_or_wait(
     await _emit_progress(f"Hermes job {status}...", force=True)
 
     step_interval = max(0.2, min(60.0, float(poll_interval or 1.5)))
-    while time.monotonic() < deadline:
-        rem = deadline - time.monotonic()
-        poll_slice = min(rem, step_interval)
+    next_poll_at = time.monotonic() + step_interval
+
+    async def _periodic_check() -> tuple[str, str, dict[str, Any] | None, dict[str, Any] | None, str | None, int | None, bool]:
+        nonlocal next_poll_at
+        if on_heartbeat is not None:
+            with suppress(Exception):
+                on_heartbeat()
+        st, out, pend, usg, err, g = await _check_once()
+        next_poll_at = time.monotonic() + step_interval
+        if st in hermes_jobs.TERMINAL_STATUSES or st == "awaiting_input":
+            await _emit_progress(f"Hermes job {st}", force=True)
+            return st, out, pend, usg, err, g, True
+        act_desc = (
+            f"{last_activity['event']}" + (f" ({last_activity['tool']})" if last_activity.get("tool") else "")
+            if last_activity
+            else st
+        )
+        await _emit_progress(f"Hermes running: {act_desc}")
+        return st, out, pend, usg, err, g, False
+
+    while True:
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        if now >= next_poll_at:
+            status, output, pending, usage, error, gen, settled = await _periodic_check()
+            if settled:
+                return status, output, pending, usage, error, gen, _finalize_activity()
+            continue
+
+        poll_slice = max(0.0, min(deadline - now, next_poll_at - now))
         try:
             ev = await asyncio.wait_for(client.events.get(), timeout=poll_slice)
         except asyncio.TimeoutError:
-            if on_heartbeat is not None:
-                with suppress(Exception):
-                    on_heartbeat()
-            status, output, pending, usage, error, gen = await _check_once()
-            if status in hermes_jobs.TERMINAL_STATUSES or status == "awaiting_input":
-                await _emit_progress(f"Hermes job {status}", force=True)
-                return status, output, pending, usage, error, gen, _finalize_activity()
-            act_desc = (
-                f"{last_activity['event']}" + (f" ({last_activity['tool']})" if last_activity.get("tool") else "")
-                if last_activity
-                else status
-            )
-            await _emit_progress(f"Hermes running: {act_desc}")
+            if time.monotonic() >= next_poll_at:
+                status, output, pending, usage, error, gen, settled = await _periodic_check()
+                if settled:
+                    return status, output, pending, usage, error, gen, _finalize_activity()
             continue
 
         if ev is None:
@@ -604,8 +623,22 @@ async def _poll_or_wait(
             delta = str(payload.get("delta") or payload.get("preview") or "")
             _note_activity("tool.progress", tool=tname or None, detail=delta or None)
             await _emit_progress(f"Hermes progress: {tname or 'working'}")
-        elif etype in ("clarify.request", "approval.request", "turn.end", "turn.completed", "turn.failed", "turn.interrupted", "prompt.settled", "session.idle"):
+        elif etype in (
+            "clarify.request",
+            "approval.request",
+            "approval.cancelled",
+            "message.complete",
+            "error",
+            "session.reclaimed",
+            "turn.end",
+            "turn.completed",
+            "turn.failed",
+            "turn.interrupted",
+            "prompt.settled",
+            "session.idle",
+        ):
             status, output, pending, usage, error, gen = await _check_once()
+            next_poll_at = time.monotonic() + step_interval
             if status in hermes_jobs.TERMINAL_STATUSES or status == "awaiting_input":
                 await _emit_progress(f"Hermes job {status}", force=True)
                 return status, output, pending, usage, error, gen, _finalize_activity()

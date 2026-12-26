@@ -42,6 +42,21 @@ class MockCanonicalGateway:
         self.send_window_request_on_resume: bool = False
         self.port: int = 0
         self._server: Any = None
+        self.active_sockets: set[Any] = set()
+
+    async def broadcast_event(self, session_id: str, event_type: str, payload: dict[str, Any] | None = None) -> None:
+        frame = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {"session_id": session_id, "type": event_type, "payload": payload or {}},
+            }
+        )
+        for ws in list(self.active_sockets):
+            try:
+                await ws.send(frame)
+            except Exception:
+                self.active_sockets.discard(ws)
 
     async def start(self) -> None:
         from websockets.asyncio.server import serve
@@ -87,6 +102,13 @@ class MockCanonicalGateway:
         return None
 
     async def _handle(self, ws: Any) -> None:
+        self.active_sockets.add(ws)
+        try:
+            await self._handle_loop(ws)
+        finally:
+            self.active_sockets.discard(ws)
+
+    async def _handle_loop(self, ws: Any) -> None:
         async for raw in ws:
             frame = json.loads(raw)
             if "method" not in frame:
