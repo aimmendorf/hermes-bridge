@@ -337,7 +337,7 @@ class TestHermesPortableBackup(unittest.TestCase):
             return tools, resources
 
         tools, resources = asyncio.run(_inspect())
-        self.assertEqual(len(tools), 23)
+        self.assertEqual(len(tools), 24)
         by_name = {t.name: t for t in tools}
         self.assertTrue(by_name['hermes_session_hygiene'].annotations.read_only_hint)
         archive = by_name['hermes_archive_session'].annotations
@@ -356,6 +356,8 @@ class TestHermesPortableBackup(unittest.TestCase):
             "hermes_inspect_boards",
             "hermes_inspect_backup",
             "hermes_runtime_status",
+            "hermes_session_hygiene",
+            "hermes_efficiency_report",
             "hermes_job_status",
             "hermes_wait_job",
         ):
@@ -372,6 +374,7 @@ class TestHermesPortableBackup(unittest.TestCase):
             "hermes://context/memory",
             "hermes://context/user",
             "hermes://runtime/status",
+            "hermes://runtime/efficiency",
         ):
             self.assertIn(req_uri, uris)
 

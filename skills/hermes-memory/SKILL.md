@@ -40,6 +40,7 @@ Prefer the `hermes_hub` MCP tools over shell commands (they enforce file locking
 19. `hermes_job_cancel(job_id, reason)` — Cleanly cancel/interrupt an active turn via gateway RPC without killing the gateway PID.
 20. `hermes_session_hygiene(profile="", min_active_messages=100, min_active_kb=250, include_ended=False, limit=25)` — Rank unarchived sessions by active body KB without returning message bodies. Either threshold flags rollover; this does not archive anything.
 21. `hermes_archive_session(session_id, archived=True, profile="")` — Soft-archive an exact session ID, or restore with `archived=False`. Uses canonical WS `session.mutate` with `operation="archive"`, not standalone `session.archive` or direct database writes.
+22. `hermes_efficiency_report(days=7, profile="default", session_limit=15)` — Read-only unified token efficiency scorecard combining `state.db` daily/model/session rollups (uncached input/call, cache hit %, paid aux overhead, local offload, leak counters, tool/skill hotspots), `hermes-teammates/data.db` per-role waste, and ProviderRouter weekly quota pace.
 
 For new `hermes_dispatch` sessions, `workdir` selects the deepest matching active project folder. Set `project_id` to an exact ID or case-insensitive slug to override it.
 

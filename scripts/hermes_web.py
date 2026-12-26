@@ -33,6 +33,7 @@ import hermes_backup  # noqa: E402
 import hermes_core  # noqa: E402
 import hermes_gateway_ws  # noqa: E402
 import hermes_runtime  # noqa: E402
+import hermes_telemetry  # noqa: E402
 
 DEFAULT_PORT = 47831
 MAX_REQUEST_BYTES = 40 * 1024 * 1024  # 40 MiB (covers 25 MiB base64 uploads)
@@ -54,6 +55,7 @@ def dispatch_tool(
         ctx = hermes_core.get_context(profile=profile, plugin_root=root)
         resolved = ctx["profile"]
         runtime: dict[str, Any] | None = None
+        efficiency: dict[str, Any] | None = None
         if ctx.get("initialized"):
             sessions = hermes_core.search_sessions(query=query, profile=resolved, limit=25, plugin_root=root)
             skills = hermes_core.list_skills(profile=resolved, plugin_root=root)
@@ -63,6 +65,11 @@ def dispatch_tool(
                     runtime = hermes_runtime.get_runtime_status(profile=resolved, limit=15, plugin_root=root)
                 except Exception:
                     runtime = None
+            if tab == "efficiency":
+                try:
+                    efficiency = hermes_telemetry.get_efficiency_report(profile=resolved, days=7, plugin_root=root)
+                except Exception:
+                    efficiency = None
         else:
             sessions = {"profile": resolved, "query": "", "mode": "recent", "sessions": []}
             skills = {"profile": resolved, "skills_dir": "", "total": 0, "skills": []}
@@ -75,6 +82,7 @@ def dispatch_tool(
             "skills": skills,
             "boards": boards,
             "runtime": runtime,
+            "efficiency": efficiency,
             "default_imported_home": str(hermes_core.DEFAULT_IMPORTED_HOME),
         }
 
@@ -195,6 +203,14 @@ def dispatch_tool(
         return hermes_runtime.get_runtime_status(
             profile=str(args.get("profile") or "default"),
             limit=int(args.get("limit") or 20),
+            plugin_root=root,
+        )
+
+    if name == "hermes_efficiency_report":
+        return hermes_telemetry.get_efficiency_report(
+            profile=str(args.get("profile") or "default"),
+            days=int(args.get("days") or 7),
+            session_limit=int(args.get("session_limit") or 15),
             plugin_root=root,
         )
 

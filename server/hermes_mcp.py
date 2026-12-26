@@ -19,6 +19,7 @@ import hermes_backup  # noqa: E402
 import hermes_core  # noqa: E402
 import hermes_gateway_ws  # noqa: E402
 import hermes_runtime  # noqa: E402
+import hermes_telemetry  # noqa: E402
 
 APP_URI = "ui://hermes/app.html"
 UI_HTML_PATH = PLUGIN_ROOT / "ui" / "app.html"
@@ -269,6 +270,24 @@ def hermes_resource_runtime_status() -> str:
         return json.dumps({"ok": False, "error": str(exc)}, indent=2)
 
 
+@mcp.resource(
+    "hermes://runtime/efficiency",
+    name="Hermes Token Efficiency Report",
+    title="Hermes 7-Day Token Efficiency Report (JSON)",
+    description="Read-only 7-day JSON telemetry report uniting state.db usage, teammates waste, leak counters, and weekly quota pace.",
+    mime_type="application/json",
+)
+def hermes_resource_efficiency() -> str:
+    try:
+        ctx = hermes_core.get_context()
+        if not ctx.get("initialized"):
+            return json.dumps({"ok": True, "initialized": False}, indent=2)
+        res = hermes_telemetry.get_efficiency_report(profile=ctx["profile"], days=7)
+        return json.dumps(res, ensure_ascii=False, indent=2)
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": str(exc)}, indent=2)
+
+
 @mcp.tool(
     name="hermes_dashboard",
     title="Hermes Agent Dashboard",
@@ -284,6 +303,7 @@ def hermes_dashboard(tab: str = "", profile: str = "", query: str = "") -> CallT
         ctx = hermes_core.get_context(profile=profile or None)
         resolved = ctx["profile"]
         runtime: dict[str, Any] | None = None
+        efficiency: dict[str, Any] | None = None
         if ctx.get("initialized"):
             sessions = hermes_core.search_sessions(query=query, profile=resolved, limit=25)
             skills = hermes_core.list_skills(profile=resolved)
@@ -293,6 +313,11 @@ def hermes_dashboard(tab: str = "", profile: str = "", query: str = "") -> CallT
                     runtime = hermes_runtime.get_runtime_status(profile=resolved, limit=15)
                 except Exception:
                     runtime = None
+            if tab == "efficiency":
+                try:
+                    efficiency = hermes_telemetry.get_efficiency_report(profile=resolved, days=7)
+                except Exception:
+                    efficiency = None
         else:
             sessions = {"profile": resolved, "query": "", "mode": "recent", "sessions": []}
             skills = {"profile": resolved, "skills_dir": "", "total": 0, "skills": []}
@@ -306,6 +331,7 @@ def hermes_dashboard(tab: str = "", profile: str = "", query: str = "") -> CallT
             "skills": skills,
             "boards": boards,
             "runtime": runtime,
+            "efficiency": efficiency,
             "default_imported_home": str(hermes_core.DEFAULT_IMPORTED_HOME),
         }
         if ctx.get("initialized"):
@@ -832,6 +858,33 @@ def hermes_session_hygiene(profile: str = "", min_active_messages: int = 100, mi
                  f"{row['active_messages']} active messages, needs_rollover={row['needs_rollover']}"
                  for row in res['sessions']]
         return _ok("\n".join(lines) or "No matching sessions.", res)
+    except Exception as exc:
+        return _err(hermes_core.redact_text(str(exc)))
+
+
+@mcp.tool(
+    name="hermes_efficiency_report",
+    title="Hermes Token Efficiency & Telemetry Report",
+    description=(
+        "Read-only unified token efficiency scorecard combining state.db daily/model/session rollups "
+        "(uncached input/call, cache hit %, paid aux overhead, local offload, leak counters, tool/skill hotspots), "
+        "hermes-teammates/data.db per-role waste, and ProviderRouter weekly subscription burn pace."
+    ),
+    annotations=_RO_ANNOTATIONS,
+    meta=SHARED_TOOL_META,
+)
+def hermes_efficiency_report(
+    days: int = 7,
+    profile: str = "default",
+    session_limit: int = 15,
+) -> CallToolResult:
+    try:
+        res = hermes_telemetry.get_efficiency_report(
+            profile=profile or "default",
+            days=days,
+            session_limit=session_limit,
+        )
+        return _ok(hermes_telemetry.format_efficiency_text(res), res)
     except Exception as exc:
         return _err(hermes_core.redact_text(str(exc)))
 
