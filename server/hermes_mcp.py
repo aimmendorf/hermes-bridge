@@ -45,31 +45,6 @@ SHARED_TOOL_META: dict[str, Any] = {
     "ui": {"visibility": ["model", "app"]},
 }
 
-_RO_ANNOTATIONS = ToolAnnotations(
-    read_only_hint=True,
-    destructive_hint=False,
-    idempotent_hint=True,
-    open_world_hint=False,
-)
-_STATE_IDEMPOTENT_ANNOTATIONS = ToolAnnotations(
-    read_only_hint=False,
-    destructive_hint=False,
-    idempotent_hint=True,
-    open_world_hint=False,
-)
-_DESTRUCTIVE_ANNOTATIONS = ToolAnnotations(
-    read_only_hint=False,
-    destructive_hint=True,
-    idempotent_hint=False,
-    open_world_hint=False,
-)
-_GATEWAY_OPEN_WORLD_ANNOTATIONS = ToolAnnotations(
-    read_only_hint=False,
-    destructive_hint=False,
-    idempotent_hint=False,
-    open_world_hint=True,
-)
-
 mcp = MCPServer("hermes-hub")
 
 
@@ -291,11 +266,8 @@ def hermes_resource_efficiency() -> str:
 @mcp.tool(
     name="hermes_dashboard",
     title="Hermes Agent Dashboard",
-    description=(
-        "Open or refresh the interactive Hermes Agent GUI (Memory & Soul, "
-        "state.db FTS5 sessions, skills library, Kanban/Cron boards, Runtime & Jobs, and Backup/Import)."
-    ),
-    annotations=_RO_ANNOTATIONS,
+    description="Open or refresh the interactive Hermes Agent GUI (Memory & Soul, state.db FTS5 sessions, skills library, Kanban/Cron boards, Runtime & Jobs, and Backup/Import).",
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
     meta=DASHBOARD_META,
 )
 def hermes_dashboard(tab: str = "", profile: str = "", query: str = "") -> CallToolResult:
@@ -358,7 +330,7 @@ def hermes_dashboard(tab: str = "", profile: str = "", query: str = "") -> CallT
     name="hermes_get_context",
     title="Get Hermes Profile Context",
     description="Read SOUL.md, USER.md, MEMORY.md, char budgets, and profile list.",
-    annotations=_RO_ANNOTATIONS,
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
     meta=SHARED_TOOL_META,
 )
 def hermes_get_context(profile: str = "") -> CallToolResult:
@@ -385,7 +357,7 @@ def hermes_get_context(profile: str = "") -> CallToolResult:
     name="hermes_switch_profile",
     title="Switch Active Hermes Profile",
     description="Switch the active Hermes profile (e.g. 'default' or a named profile) and sync rules/AGENTS.md.",
-    annotations=_STATE_IDEMPOTENT_ANNOTATIONS,
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False),
     meta=SHARED_TOOL_META,
 )
 def hermes_switch_profile(profile: str) -> CallToolResult:
@@ -402,11 +374,8 @@ def hermes_switch_profile(profile: str) -> CallToolResult:
 @mcp.tool(
     name="hermes_update_memory",
     title="Update Hermes Memory or Soul",
-    description=(
-        "Update MEMORY.md (max 2200 chars), USER.md (max 1375 chars), or SOUL.md "
-        "preserving § entry delimiters, lock files, backups, and AGENTS.md sync."
-    ),
-    annotations=_DESTRUCTIVE_ANNOTATIONS,
+    description="Update MEMORY.md (max 2200 chars), USER.md (max 1375 chars), or SOUL.md preserving § entry delimiters, lock files, backups, and AGENTS.md sync.",
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False),
     meta=SHARED_TOOL_META,
 )
 def hermes_update_memory(
@@ -441,7 +410,7 @@ def hermes_update_memory(
     name="hermes_search_sessions",
     title="Search Hermes Sessions (state.db)",
     description="Search past Hermes Agent conversations in state.db via FTS5 (or list recent when query is empty).",
-    annotations=_RO_ANNOTATIONS,
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
     meta=SHARED_TOOL_META,
 )
 def hermes_search_sessions(query: str = "", profile: str = "", limit: int = 20) -> CallToolResult:
@@ -464,11 +433,8 @@ def hermes_search_sessions(query: str = "", profile: str = "", limit: int = 20) 
 @mcp.tool(
     name="hermes_get_session",
     title="Read Hermes Session Transcript",
-    description=(
-        "Read active messages and metadata for a specific Hermes session ID from state.db. "
-        "By default omits raw tool-call/result rows (include_tools=False) so conversation turns stay readable."
-    ),
-    annotations=_RO_ANNOTATIONS,
+    description="Read active messages and metadata for a specific Hermes session ID from state.db. By default omits raw tool-call/result rows (include_tools=False) so conversation turns stay readable.",
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
     meta=SHARED_TOOL_META,
 )
 def hermes_get_session(
@@ -527,7 +493,7 @@ def hermes_get_session(
     name="hermes_list_skills",
     title="List Hermes Skills",
     description="List Hermes skills with custom/bundled classification and global/project mount scopes.",
-    annotations=_RO_ANNOTATIONS,
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
     meta=SHARED_TOOL_META,
 )
 def hermes_list_skills(profile: str = "", category: str = "", query: str = "") -> CallToolResult:
@@ -548,7 +514,7 @@ def hermes_list_skills(profile: str = "", category: str = "", query: str = "") -
     name="hermes_read_skill",
     title="Read Hermes Skill",
     description="Read the full SKILL.md and list bundled references/scripts/templates for a Hermes skill.",
-    annotations=_RO_ANNOTATIONS,
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
     meta=SHARED_TOOL_META,
 )
 def hermes_read_skill(skill_name: str, profile: str = "") -> CallToolResult:
@@ -563,7 +529,7 @@ def hermes_read_skill(skill_name: str, profile: str = "") -> CallToolResult:
     name="hermes_save_skill",
     title="Save Hermes Skill",
     description="Create or update a SKILL.md in the Hermes skills library with frontmatter validation and backup.",
-    annotations=_STATE_IDEMPOTENT_ANNOTATIONS,
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False),
     meta=SHARED_TOOL_META,
 )
 def hermes_save_skill(
@@ -584,11 +550,8 @@ def hermes_save_skill(
 @mcp.tool(
     name="hermes_inspect_boards",
     title="Inspect Hermes Kanban, Projects, & Cron",
-    description=(
-        "Read-only inspection of default and named Kanban boards (kanban/boards/*/kanban.db), "
-        "projects.db, and cron/jobs.json. Optional board slug filter."
-    ),
-    annotations=_RO_ANNOTATIONS,
+    description="Read-only inspection of default and named Kanban boards (kanban/boards/*/kanban.db), projects.db, and cron/jobs.json. Optional board slug filter.",
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
     meta=SHARED_TOOL_META,
 )
 def hermes_inspect_boards(profile: str = "", board: str = "") -> CallToolResult:
@@ -634,11 +597,8 @@ def hermes_inspect_boards(profile: str = "", board: str = "") -> CallToolResult:
 @mcp.tool(
     name="hermes_inspect_backup",
     title="Inspect Hermes Backup Archive or Folder",
-    description=(
-        "Preview a Hermes backup (.zip, .tar.gz, or folder) before importing: "
-        "shows detected profiles, file counts, sizes, and any filtered secrets."
-    ),
-    annotations=_RO_ANNOTATIONS,
+    description="Preview a Hermes backup (.zip, .tar.gz, or folder) before importing: shows detected profiles, file counts, sizes, and any filtered secrets.",
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
     meta=SHARED_TOOL_META,
 )
 def hermes_inspect_backup(source_path: str) -> CallToolResult:
@@ -659,11 +619,8 @@ def hermes_inspect_backup(source_path: str) -> CallToolResult:
 @mcp.tool(
     name="hermes_import_backup",
     title="Import Hermes Backup from Local Path",
-    description=(
-        "Import a Hermes backup (.zip, .tar.gz, or folder) into a local store, "
-        "strictly excluding secrets/credentials, and optionally activate it in Antigravity."
-    ),
-    annotations=_DESTRUCTIVE_ANNOTATIONS,
+    description="Import a Hermes backup (.zip, .tar.gz, or folder) into a local store, strictly excluding secrets/credentials, and optionally activate it in Antigravity.",
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False),
     meta=SHARED_TOOL_META,
 )
 def hermes_import_backup(
@@ -701,11 +658,8 @@ def hermes_import_backup(
 @mcp.tool(
     name="hermes_import_backup_upload",
     title="Import Uploaded Hermes Backup Archive",
-    description=(
-        "Import a base64-encoded .zip or .tar.gz Hermes backup uploaded from the GUI "
-        "(up to 25 MiB; use hermes_import_backup with a local path for larger state.db archives)."
-    ),
-    annotations=_DESTRUCTIVE_ANNOTATIONS,
+    description="Import a base64-encoded .zip or .tar.gz Hermes backup uploaded from the GUI (up to 25 MiB; use hermes_import_backup with a local path for larger state.db archives).",
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False),
     meta=SHARED_TOOL_META,
 )
 def hermes_import_backup_upload(
@@ -742,11 +696,8 @@ def hermes_import_backup_upload(
 @mcp.tool(
     name="hermes_export_backup",
     title="Export Portable Hermes Backup",
-    description=(
-        "Export a clean, secret-free portable .zip backup of selected Hermes profiles "
-        "using WAL-safe SQLite backups, ready to import on another machine (e.g. macOS)."
-    ),
-    annotations=_STATE_IDEMPOTENT_ANNOTATIONS,
+    description="Export a clean, secret-free portable .zip backup of selected Hermes profiles using WAL-safe SQLite backups, ready to import on another machine (e.g. macOS).",
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
     meta=SHARED_TOOL_META,
 )
 def hermes_export_backup(
@@ -777,7 +728,7 @@ def hermes_export_backup(
     name="hermes_set_source",
     title="Switch Hermes Data Directory",
     description="Point the Hermes bridge at a different local Hermes home or imported backup directory.",
-    annotations=_STATE_IDEMPOTENT_ANNOTATIONS,
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False),
     meta=SHARED_TOOL_META,
 )
 def hermes_set_source(hermes_home: str, active_profile: str = "") -> CallToolResult:
@@ -798,12 +749,8 @@ def hermes_set_source(hermes_home: str, active_profile: str = "") -> CallToolRes
 @mcp.tool(
     name="hermes_runtime_status",
     title="Inspect Hermes Runtime, Teammates Ledger, & Quotas",
-    description=(
-        "Read-only status of the local Hermes Gateway (PID, version, served profiles via OS-ACL control pipe), "
-        "hermes-teammates/data.db recent runs and per-role scorecard, work/ directory hygiene, "
-        "optional ProviderRouter quota snapshot, and plugin-local bridge jobs."
-    ),
-    annotations=_RO_ANNOTATIONS,
+    description="Read-only status of the local Hermes Gateway (PID, version, served profiles via OS-ACL control pipe), hermes-teammates/data.db recent runs and per-role scorecard, work/ directory hygiene, optional ProviderRouter quota snapshot, and plugin-local bridge jobs.",
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
     meta=SHARED_TOOL_META,
 )
 def hermes_runtime_status(profile: str = "default", limit: int = 20) -> CallToolResult:
@@ -847,7 +794,7 @@ def hermes_runtime_status(profile: str = "default", limit: int = 20) -> CallTool
     name="hermes_session_hygiene",
     title="Inspect Session Hygiene",
     description="Rank unarchived sessions by active message KB (read-only, no message bodies). Either threshold flags rollover; ended sessions are optional.",
-    annotations=_RO_ANNOTATIONS,
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
     meta=SHARED_TOOL_META,
 )
 def hermes_session_hygiene(profile: str = "", min_active_messages: int = 100, min_active_kb: int = 250,
@@ -865,12 +812,8 @@ def hermes_session_hygiene(profile: str = "", min_active_messages: int = 100, mi
 @mcp.tool(
     name="hermes_efficiency_report",
     title="Hermes Token Efficiency & Telemetry Report",
-    description=(
-        "Read-only unified token efficiency scorecard combining state.db daily/model/session rollups "
-        "(uncached input/call, cache hit %, paid aux overhead, local offload, leak counters, tool/skill hotspots), "
-        "hermes-teammates/data.db per-role waste, and ProviderRouter weekly subscription burn pace."
-    ),
-    annotations=_RO_ANNOTATIONS,
+    description="Read-only unified token efficiency scorecard combining state.db daily/model/session rollups (uncached input/call, cache hit %, paid aux overhead, local offload, leak counters, tool/skill hotspots), hermes-teammates/data.db per-role waste, and ProviderRouter weekly subscription burn pace.",
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
     meta=SHARED_TOOL_META,
 )
 def hermes_efficiency_report(
@@ -893,7 +836,7 @@ def hermes_efficiency_report(
     name="hermes_archive_session",
     title="Archive or Restore a Session",
     description="Soft-archive one exact session ID, or restore with archived=false. Uses canonical :9120/api/ws session.mutate (operation=archive), not standalone session.archive, bulk CLI or direct database writes.",
-    annotations=_STATE_IDEMPOTENT_ANNOTATIONS,
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False),
     meta=SHARED_TOOL_META,
 )
 async def hermes_archive_session(session_id: str, archived: bool = True, profile: str = "") -> CallToolResult:
@@ -907,13 +850,8 @@ async def hermes_archive_session(session_id: str, archived: bool = True, profile
 @mcp.tool(
     name="hermes_dispatch",
     title="Dispatch Turn to Running Hermes Gateway",
-    description=(
-        "Send a prompt to the running local Hermes Gateway over its canonical loopback WebSocket "
-        "(zero secrets, OS-ACL ticket, preserves Desktop/Mobile sync and in-process hermes-teammates ownership). "
-        "For new sessions, project_id (ID or slug) overrides automatic project selection by workdir. "
-        "Never uses --yolo or auto-approves proposals; enforces per-session busy guard and idempotency_key deduplication."
-    ),
-    annotations=_GATEWAY_OPEN_WORLD_ANNOTATIONS,
+    description="Send a prompt to the running local Hermes Gateway over its canonical loopback WebSocket (zero secrets, OS-ACL ticket, preserves Desktop/Mobile sync and in-process hermes-teammates ownership). For new sessions, project_id (ID or slug) overrides automatic project selection by workdir. Never uses --yolo or auto-approves proposals; enforces per-session busy guard and idempotency_key deduplication.",
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True),
     meta=SHARED_TOOL_META,
 )
 async def hermes_dispatch(
@@ -960,12 +898,8 @@ async def hermes_dispatch(
 @mcp.tool(
     name="hermes_job_status",
     title="Check Hermes Gateway Job Status",
-    description=(
-        "Poll or wait (0..60s) on a dispatched Hermes job. Surfaces running (with live tool activity "
-        "and active teammates), awaiting_input (clarify or approval prompt requiring explicit user response "
-        "via hermes_reply), completed, failed, or cancelled status plus bounded output tail and usage receipts."
-    ),
-    annotations=_RO_ANNOTATIONS,
+    description="Poll or wait (0..60s) on a dispatched Hermes job. Surfaces running (with live tool activity and active teammates), awaiting_input (clarify or approval prompt requiring explicit user response via hermes_reply), completed, failed, or cancelled status plus bounded output tail and usage receipts.",
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
     meta=SHARED_TOOL_META,
 )
 async def hermes_job_status(
@@ -1000,14 +934,8 @@ async def hermes_job_status(
 @mcp.tool(
     name="hermes_wait_job",
     title="Wait in Background for Hermes Job Settlement",
-    description=(
-        "Wait asynchronously in the background (up to 3600s, default 1800s) over the live Hermes Gateway "
-        "WebSocket until a dispatched Hermes job reaches a terminal state (completed/failed/cancelled) or "
-        "pauses at awaiting_input (clarify/approval prompt). Configured with background='always' in Antigravity "
-        "so your chat stays responsive and wakes automatically the instant Hermes finishes or needs input — "
-        "no polling loops or schedule timers required."
-    ),
-    annotations=_RO_ANNOTATIONS,
+    description="Wait asynchronously in the background (up to 3600s, default 1800s) over the live Hermes Gateway WebSocket until a dispatched Hermes job reaches a terminal state (completed/failed/cancelled) or pauses at awaiting_input (clarify/approval prompt). Configured with background='always' in Antigravity so your chat stays responsive and wakes automatically the instant Hermes finishes or needs input — no polling loops or schedule timers required.",
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
     meta=SHARED_TOOL_META,
 )
 async def hermes_wait_job(
@@ -1046,11 +974,8 @@ async def hermes_wait_job(
 @mcp.tool(
     name="hermes_reply",
     title="Reply or Relay Approval to Hermes Job",
-    description=(
-        "Relay an explicit user approval, clarify answer, or follow-up turn to an existing Hermes job's session. "
-        "Never auto-approves; validates approval choices against the pending prompt's allowed choices."
-    ),
-    annotations=_GATEWAY_OPEN_WORLD_ANNOTATIONS,
+    description="Relay an explicit user approval, clarify answer, or follow-up turn to an existing Hermes job's session. Never auto-approves; validates approval choices against the pending prompt's allowed choices.",
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True),
     meta=SHARED_TOOL_META,
 )
 async def hermes_reply(
@@ -1086,10 +1011,8 @@ async def hermes_reply(
 @mcp.tool(
     name="hermes_job_cancel",
     title="Cancel Active Hermes Job Turn",
-    description=(
-        "Cancel or interrupt an active Hermes job turn cleanly via gateway RPC without killing the Hermes gateway PID."
-    ),
-    annotations=_STATE_IDEMPOTENT_ANNOTATIONS,
+    description="Cancel or interrupt an active Hermes job turn cleanly via gateway RPC without killing the Hermes gateway PID.",
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False),
     meta=SHARED_TOOL_META,
 )
 async def hermes_job_cancel(job_id: str, reason: str = "") -> CallToolResult:

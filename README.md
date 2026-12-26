@@ -1,4 +1,5 @@
 # Hermes Bridge
+[![M8ven Score](https://m8ven.ai/badge/mcp/aimmendorf-hermes-bridge-tzet4k?v=adc3e336e2e099cde803b90fa628fcdc)](https://m8ven.ai/mcp/aimmendorf-hermes-bridge-tzet4k?s=readme)
 
 A cross-platform MCP bridge for **Hermes Agent** — packaged as a native **Google Antigravity** plugin (MCP server, MCP App side-pane GUI, SessionStart hook, MCP Resources, and skill) with built-in **OpenAI Codex Desktop / CLI** and **Claude Code** installers, working with both a live local Hermes installation (Windows, macOS, Linux) **and** standalone imported Hermes backups.
 
@@ -15,8 +16,8 @@ A cross-platform MCP bridge for **Hermes Agent** — packaged as a native **Goog
 - **Always-On Memory & Persona Sync (`rules/AGENTS.md`, `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`)**
   - Automatically syncs the active profile's `USER.md` and `MEMORY.md` into Antigravity `rules/AGENTS.md` (keeping `SOUL.md` discoverable via `hermes_get_context` / `hermes://context/soul` to avoid backend rule-prompt 429 collisions) and syncs fenced `<!-- HERMES-SYNC:START --> ... <!-- HERMES-SYNC:END -->` blocks (with `SOUL.md` included) into Codex and Claude Code on `SessionStart` and on profile/memory/backup changes.
 - **MCP Standards (`ToolAnnotations` & Read-Only Resources)**
-  - Every tool declares standard MCP `ToolAnnotations` (`read_only_hint`, `destructive_hint`, `idempotent_hint`, `open_world_hint`).
-  - Exposes read-only MCP Resources: `hermes://context/soul`, `hermes://context/memory`, `hermes://context/user`, and `hermes://runtime/status` alongside the `ui://hermes/app.html` MCP App.
+  - All 24 tools declare inline MCP `ToolAnnotations` with explicit booleans for `readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint` (SDK fields `read_only_hint`, `destructive_hint`, `idempotent_hint`, `open_world_hint`) and a single-line description.
+  - Exposes 6 read-only MCP Resources: `hermes://context/soul`, `hermes://context/memory`, `hermes://context/user`, `hermes://runtime/status`, and `hermes://runtime/efficiency`, alongside the `ui://hermes/app.html` MCP App.
 - **Interactive 6-Tab GUI (`ui/app.html` + `scripts/hermes_web.py`)**
   - Rendered natively inside Antigravity via `@modelcontextprotocol/ext-apps` or over loopback token-auth HTTP for Codex / Claude Code:
     - **Memory & Soul** — View/edit `MEMORY.md` (2,200-char cap), `USER.md` (1,375-char cap), and `SOUL.md` with live character-budget meters, duplicate-entry hints, and one-click *Attach to Chat*.
@@ -43,7 +44,7 @@ A cross-platform MCP bridge for **Hermes Agent** — packaged as a native **Goog
 ├── install.sh                       # macOS / Linux installer (Antigravity, --codex, --claude-code, --all)
 ├── install.ps1                      # Windows PowerShell installer (Antigravity, -Codex, -ClaudeCode, -All)
 ├── assets/logo.svg                  # Plugin icon
-├── server/hermes_mcp.py             # MCP server & MCP App host (hermes_hub: 23 tools + 5 resources)
+├── server/hermes_mcp.py             # MCP server & MCP App host (hermes_hub: 24 tools + 6 resources)
 ├── sidecars/hermes-events/
 │   └── run_sidecar.py               # Antigravity App companion sidecar launcher (sidecar.json generated at install)
 ├── scripts/
@@ -114,7 +115,7 @@ Enable **Hermes Agent** under **Customizations → Plugins** in Antigravity (res
 
    Optional flags for `install.sh`: `--dest <DIR>`, `--import <PATH>`, `--no-sessions`, `--merge`, `--codex`, `--claude-code`, `--both`, `--all`.
 
-## MCP Tools & Resources Reference (`hermes_hub` — 23 Tools, 5 Resources)
+## MCP Tools & Resources Reference (`hermes_hub` — 24 Tools, 6 Resources)
 
 | Tool | Purpose |
 | :--- | :--- |
@@ -124,6 +125,7 @@ Enable **Hermes Agent** under **Customizations → Plugins** in Antigravity (res
 | `hermes_update_memory` | Add/replace/remove/set entries in `memory`, `user`, or `soul` with cap, lock, and backup enforcement |
 | `hermes_search_sessions` | Query `state.db` via FTS5 (or list recent sessions) |
 | `hermes_get_session` | Read active messages for a specific session ID (`include_tools=False` default, configurable `max_chars`) |
+| `hermes_efficiency_report` | Read-only token efficiency scorecard (default 7 days): `state.db` daily/model/session rollups (uncached input/call, cache hit %, paid aux overhead, local offload, leak counters, tool/skill hotspots), `hermes-teammates/data.db` per-role waste, and ProviderRouter weekly subscription burn pace |
 | `hermes_session_hygiene` | Read-only bloat report across unarchived sessions (`active_messages`, `active_kb`, `compression_failure_error`, `needs_rollover` flag) |
 | `hermes_archive_session` | Soft-archive or restore an exact session ID via canonical `:9120/api/ws` `session.mutate(operation="archive")` (zero direct `state.db` writes) |
 | `hermes_list_skills` / `hermes_read_skill` / `hermes_save_skill` | Browse, inspect, and curate `SKILL.md` files |
@@ -140,7 +142,9 @@ Enable **Hermes Agent** under **Customizations → Plugins** in Antigravity (res
 | `hermes_reply` | Relay an explicit user approval, clarify response, or follow-up turn to a job's session (never auto-approves) |
 | `hermes_job_cancel` | Cleanly interrupt an active turn via gateway RPC without killing the gateway PID |
 
-**Read-Only MCP Resources:** `ui://hermes/app.html` (MCP App), `hermes://context/soul`, `hermes://context/memory`, `hermes://context/user`, and `hermes://runtime/status`.
+**Read-Only MCP Resources (6):** `ui://hermes/app.html` (MCP App), `hermes://context/soul`, `hermes://context/memory`, `hermes://context/user`, `hermes://runtime/status`, and `hermes://runtime/efficiency` (7-day JSON token efficiency report for the active profile).
+
+**Tool annotation matrix:** read-only (`readOnlyHint=true`, idempotent): `hermes_dashboard`, `hermes_get_context`, `hermes_search_sessions`, `hermes_get_session`, `hermes_list_skills`, `hermes_read_skill`, `hermes_inspect_boards`, `hermes_inspect_backup`, `hermes_runtime_status`, `hermes_session_hygiene`, `hermes_efficiency_report`, `hermes_job_status`, `hermes_wait_job`. Idempotent state changes: `hermes_switch_profile`, `hermes_set_source`, `hermes_archive_session`. Destructive: `hermes_update_memory`, `hermes_save_skill` (overwrites `SKILL.md`, writes timestamped backups), `hermes_import_backup`, `hermes_import_backup_upload`, `hermes_job_cancel` (idempotent). Open-world gateway turns: `hermes_dispatch`, `hermes_reply`. `hermes_export_backup` sets all four hints to `false` (timestamped output, not idempotent).
 
 *(Note: Live Gateway Bridge dispatch/status/reply/cancel is verified on Windows against Hermes Agent `1.0.7`–`1.1.0` via overlapped Named Pipes; POSIX `AF_UNIX` control socket support is implemented for macOS/Linux and should be treated as experimental until verified on your target host.)*
 
