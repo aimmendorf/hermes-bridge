@@ -14,6 +14,7 @@ Unifies three local stores (strictly `?mode=ro`, zero secrets, zero external cal
 from __future__ import annotations
 
 import json
+import math
 import pathlib
 import sqlite3
 import time
@@ -100,6 +101,11 @@ def _parse_ts(val: Any) -> float | None:
         except ValueError:
             return None
     return None
+
+
+def _tool_kb(byte_count: int) -> float:
+    """Match SQLite ROUND(..., 1) for nonnegative byte totals, including half ties."""
+    return ((byte_count * 10 + 512) // 1024) / 10.0
 
 
 def _analyze_state_db(
@@ -416,8 +422,7 @@ def _analyze_state_db(
         top_skills: list[dict[str, Any]] = []
         if "messages" in tables and "timestamp" in mcols:
             has_dk = "display_kind" in mcols
-            has_act = "active" in mcols
-            # Deduplicate compaction copies by (session_id, round(timestamp), role, tool_name, prefix)
+            # Notification and verification counters retain their own deduplication rules.
             if has_dk:
                 row_n = conn.execute(
                     """
@@ -429,6 +434,7 @@ def _analyze_state_db(
                 ).fetchone()
                 int_notifs = int(row_n[0] or 0)
 
+        if {"timestamp", "session_id", "role", "tool_name", "content"} <= mcols:
             row_v = conn.execute(
                 """
                 SELECT COUNT(DISTINCT session_id || '|' || CAST(ROUND(timestamp) AS INT) || '|' || COALESCE(tool_name, ''))
@@ -441,57 +447,77 @@ def _analyze_state_db(
             ).fetchone()
             verify_hits = int(row_v[0] or 0)
 
-            act_clause = "AND COALESCE(active, 1) = 1" if has_act else ""
+            # Scan all tool history once; active/compacted flags describe context, not calls.
+            sel_id = "id" if "id" in mcols else "rowid"
+            sel_call_id = "tool_call_id" if "tool_call_id" in mcols else "NULL"
+            # Retain only identity, preference, byte count and parsed skill label, never payloads.
+            winners: dict[tuple[Any, ...], tuple[bool, int, str, int, str | None]] = {}
             for tr in conn.execute(
                 f"""
-                SELECT COALESCE(tool_name, '<unknown>') AS tool_name,
-                       COUNT(*) AS calls,
-                       ROUND(COALESCE(SUM(length(CAST(COALESCE(content, '') AS BLOB))), 0) / 1024.0, 1) AS total_kb
+                SELECT {sel_id} AS message_id, session_id, timestamp, tool_name,
+                       {sel_call_id} AS call_id,
+                       substr(content, 1, 64) AS prefix,
+                       length(CAST(COALESCE(content, '') AS BLOB)) AS byte_count,
+                       CASE WHEN tool_name = 'skill_view' THEN content END AS skill_content
                 FROM messages
-                WHERE timestamp >= ? AND role = 'tool' {act_clause}
-                GROUP BY tool_name
-                ORDER BY total_kb DESC, calls DESC
-                LIMIT 10
+                WHERE timestamp >= ? AND role = 'tool'
                 """,
                 (cutoff_ts,),
-            ).fetchall():
-                top_tools.append(dict(tr))
+            ):
+                timestamp = tr["timestamp"]
+                if not isinstance(timestamp, (int, float)) or not math.isfinite(timestamp):
+                    continue
+                call_id = tr["call_id"]
+                if call_id is not None and call_id != "":
+                    sig = (tr["session_id"], call_id)
+                else:
+                    # Legacy tool identity uses Python half-even, not SQL ROUND.
+                    sig = (
+                        tr["session_id"], int(round(timestamp)),
+                        tr["tool_name"], tr["prefix"],
+                    )
+                prefix = tr["prefix"]
+                pruned = isinstance(prefix, str) and prefix.startswith("[SKILL_PRUNED")
+                message_id = tr["message_id"]
+                previous = winners.get(sig)
+                if previous is not None and (pruned, message_id) >= previous[:2]:
+                    continue
 
-            # Skill views (deduplicated across compaction copies by timestamp+name+file)
-            skill_seen: set[tuple[str, int, str, str]] = set()
+                skill = None
+                raw = tr["skill_content"]
+                if isinstance(raw, str) and raw.startswith("{"):
+                    try:
+                        obj = json.loads(raw)
+                    except (ValueError, RecursionError):
+                        obj = None
+                    if isinstance(obj, dict) and obj.get("name"):
+                        sname = str(obj["name"])
+                        sfile = str(obj.get("file") or "SKILL.md")
+                        skill = f"{sname} ({sfile})" if sfile != "SKILL.md" else sname
+                tool = tr["tool_name"] if tr["tool_name"] is not None else "<unknown>"
+                winners[sig] = (pruned, message_id, tool, tr["byte_count"], skill)
+
+            tool_agg: dict[str, list[int]] = {}
             skill_agg: dict[str, list[int]] = {}
-            for sr in conn.execute(
-                """
-                SELECT session_id, timestamp, content
-                FROM messages
-                WHERE timestamp >= ? AND role = 'tool' AND tool_name = 'skill_view'
-                """,
-                (cutoff_ts,),
-            ).fetchall():
-                raw = sr["content"] or ""
-                if not raw.startswith("{"):
-                    continue
-                try:
-                    obj = json.loads(raw)
-                except Exception:
-                    continue
-                if not isinstance(obj, dict) or not obj.get("name"):
-                    continue
-                sname = str(obj.get("name"))
-                sfile = str(obj.get("file") or "SKILL.md")
-                sig = (sr["session_id"], int(round(float(sr["timestamp"] or 0))), sname, sfile)
-                if sig in skill_seen:
-                    continue
-                skill_seen.add(sig)
-                blen = len(raw.encode("utf-8", "ignore"))
-                sv_calls += 1
-                sv_bytes += blen
-                key = f"{sname} ({sfile})" if sfile != "SKILL.md" else sname
-                entry = skill_agg.setdefault(key, [0, 0])
+            for _, _, tool, blen, skill in winners.values():
+                entry = tool_agg.setdefault(tool, [0, 0])
                 entry[0] += 1
                 entry[1] += blen
+                if tool == "skill_view":
+                    sv_calls += 1
+                    sv_bytes += blen
+                if skill is None:
+                    continue
+                entry = skill_agg.setdefault(skill, [0, 0])
+                entry[0] += 1
+                entry[1] += blen
+
+            for tool, (cnt, btot) in tool_agg.items():
+                top_tools.append({"tool_name": tool, "calls": cnt, "total_kb": _tool_kb(btot)})
+            top_tools.sort(key=lambda item: (-item["total_kb"], -item["calls"]))
+            top_tools = top_tools[:10]
             for sname, (cnt, btot) in sorted(skill_agg.items(), key=lambda kv: (-kv[1][1], -kv[1][0]))[:10]:
-                top_skills.append({"skill": sname, "calls": cnt, "total_kb": round(btot / 1024.0, 1)})
+                top_skills.append({"skill": sname, "calls": cnt, "total_kb": _tool_kb(btot)})
 
         paid_denom = paid_main_billable + paid_aux_billable
         paid_aux_pct = round(100.0 * paid_aux_billable / paid_denom, 1) if paid_denom > 0 else 0.0
@@ -522,7 +548,7 @@ def _analyze_state_db(
                 "internal_notifications": int_notifs,
                 "verify_stop_hits": verify_hits,
                 "skill_view_calls": sv_calls,
-                "skill_view_kb": round(sv_bytes / 1024.0, 1),
+                "skill_view_kb": _tool_kb(sv_bytes),
                 "sessions_needing_rollover": rollover_count,
             },
             "daily": daily_list,

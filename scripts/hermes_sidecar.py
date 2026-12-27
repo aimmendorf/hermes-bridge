@@ -21,8 +21,10 @@ import collections
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -45,6 +47,57 @@ MAX_PUSH_BODY_CHARS = 3500
 
 
 AgentApiRunner = Callable[[list[str], float], tuple[int, str]]
+
+
+def _resolve_agentapi_command(
+    binary: str, *, is_windows: bool | None = None
+) -> tuple[list[str], bool]:
+    """Return the native argv prefix and whether a batch-safe single-line prompt is needed."""
+    if is_windows is None:
+        is_windows = os.name == "nt"
+    if not is_windows or not binary.lower().endswith((".bat", ".cmd")):
+        return [binary], False
+
+    fallback = ([binary], True)
+    try:
+        info = os.lstat(binary)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+            return fallback
+        with open(binary, "rb") as wrapper:
+            data = wrapper.read(4097)
+        if len(data) > 4096:
+            return fallback
+        text = data.decode("utf-8-sig")
+        commands = []
+        for line in re.split(r"\r\n|\r|\n", text):
+            line = line.strip(" \t")
+            if not line or re.fullmatch(r"@echo[ \t]+off", line, re.IGNORECASE):
+                continue
+            if line.startswith("::") or re.match(r"rem(?:[ \t]|$)", line, re.IGNORECASE):
+                continue
+            commands.append(line)
+        if len(commands) != 1:
+            return fallback
+
+        # Accept only a quoted executable, literal argument tokens and a final %*.
+        match = re.fullmatch(
+            r'"((?:[A-Za-z]:)?[\\/][^"\x00-\x1f&|<>^%!()`:;*?$]+)"'
+            r'((?:[ \t]+[A-Za-z0-9_./:=+@-]+)*)[ \t]+%\*',
+            commands[0],
+        )
+        if not match:
+            return fallback
+        target, args = match.groups()
+        if (
+            not os.path.isabs(target)
+            or target.replace("\\", "/").startswith("//")
+            or not target.lower().endswith(".exe")
+            or not stat.S_ISREG(os.lstat(target).st_mode)
+        ):
+            return fallback
+        return [target, *args.split()], False
+    except (OSError, UnicodeError, ValueError):
+        return fallback
 
 
 def _default_agentapi_runner(cmd: list[str], timeout: float) -> tuple[int, str]:
@@ -270,6 +323,7 @@ class HermesEventSidecar:
             return stats
 
         agentapi = self._resolve_agentapi()
+        prefix, batch_fallback = _resolve_agentapi_command(agentapi) if agentapi else ([], False)
         for ev in pending:
             if not self._rate_limit_ok():
                 stats["rate_limited"] += 1
@@ -280,11 +334,13 @@ class HermesEventSidecar:
                 continue
 
             prompt = format_agentapi_prompt(ev)
+            if batch_fallback:
+                prompt = re.sub(r"\r\n|\r|\n", " | ", prompt)
             target = ev.get("target_conversation_id")
             if target:
-                cmd = [agentapi, "send-message", str(target), prompt]
+                cmd = [*prefix, "send-message", str(target), prompt]
             else:
-                cmd = [agentapi, "new-conversation", prompt]
+                cmd = [*prefix, "new-conversation", prompt]
 
             rc, detail = self._agentapi_runner(cmd, self.agentapi_timeout_s)
             self._push_timestamps.append(self._clock())

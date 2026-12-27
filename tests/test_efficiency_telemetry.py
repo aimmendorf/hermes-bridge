@@ -8,6 +8,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
 PLUGIN_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -31,6 +32,76 @@ class TestEfficiencyTelemetry(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
+
+    def test_tool_replay_accounting(self) -> None:
+        self._seed_state_db()
+        path = self.home / "state.db"
+        payload = json.dumps({"name": "demo", "content": "é" * 512}, ensure_ascii=False)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("DELETE FROM messages")
+            db.execute("ALTER TABLE messages ADD COLUMN tool_call_id TEXT")
+            db.executemany(
+                "INSERT INTO messages(session_id, role, content, tool_name, timestamp, active, compacted, tool_call_id) "
+                "VALUES (?, 'tool', ?, ?, ?, ?, ?, ?)",
+                [
+                    ("s_new", payload, "skill_view", self.now, 0, 1, "a"),
+                    ("s_new", "[SKILL_PRUNED: demo]", "skill_view", self.now + 2, 1, 0, "a"),
+                    ("s_new", payload, "skill_view", self.now, 1, 0, "b"),
+                    ("s_new", payload, "skill_view", self.now + 3, 1, 0, "b"),
+                    ("s_span", "[SKILL_PRUNED: demo]", "skill_view", self.now, 1, 0, "a"),
+                    ("s_span", payload, "skill_view", self.now, 1, 0, "a"),
+                    ("s_new", "x" * 1024, "read_file", self.now, 0, 1, "c"),
+                    ("s_new", "y" * 512, "read_file", self.now, 1, 0, ""),
+                    ("s_new", "y" * 128, "read_file", self.now + 0.1, 1, 0, None),
+                    ("s_new", "old", "other", self.now - 1, 1, 0, "d"),
+                ],
+            )
+        result = hermes_telemetry._analyze_state_db(path, self.now, 10)
+        kb = round(3 * len(payload.encode()) / 1024, 1)
+        self.assertEqual(result["top_tools"], [
+            {"tool_name": "skill_view", "calls": 3, "total_kb": kb},
+            {"tool_name": "read_file", "calls": 2, "total_kb": 1.5},
+        ])
+        self.assertEqual(result["leaks"]["skill_view_calls"], 3)
+        self.assertEqual(result["leaks"]["skill_view_kb"], kb)
+        self.assertEqual(result["top_skills"], [{"skill": "demo", "calls": 3, "total_kb": kb}])
+
+    def test_skill_totals_include_unnamed_results(self) -> None:
+        self._seed_state_db()
+        path = self.home / "state.db"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("DELETE FROM messages")
+            db.executemany(
+                "INSERT INTO messages(session_id, role, content, tool_name, timestamp) "
+                "VALUES ('s_new', 'tool', ?, 'skill_view', ?)",
+                [(raw.ljust(256), self.now) for raw in (
+                    '{"name":"demo","file":"notes.md"}', '{"error":"failed"}',
+                    '[SKILL_PRUNED: demo]', 'not JSON', '{',
+                )],
+            )
+        result = hermes_telemetry._analyze_state_db(path, self.now, 10)
+        self.assertEqual(result["top_tools"], [{"tool_name": "skill_view", "calls": 5, "total_kb": 1.3}])
+        self.assertEqual(result["leaks"]["skill_view_calls"], 5)
+        self.assertEqual(result["leaks"]["skill_view_kb"], 1.3)
+        self.assertEqual(result["top_skills"], [{"skill": "demo (notes.md)", "calls": 1, "total_kb": 0.3}])
+
+    def test_legacy_tool_replay_accounting(self) -> None:
+        self._seed_state_db()
+        path = self.home / "state.db"
+        payload = json.dumps({"name": "legacy", "content": "a" * 1024})
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("DROP TABLE messages")
+            db.execute("CREATE TABLE messages(session_id TEXT, role TEXT, tool_name TEXT, timestamp REAL, content TEXT)")
+            db.executemany("INSERT INTO messages VALUES ('s_new', 'tool', 'skill_view', ?, ?)", [
+                (self.now, payload), (self.now + 0.1, payload), (self.now, payload.replace('aaa', 'bbb')),
+                ("bad", payload), (None, payload), (float("inf"), payload),
+            ])
+        result = hermes_telemetry._analyze_state_db(path, self.now, 10)
+        kb = round(2 * len(payload.encode()) / 1024, 1)
+        self.assertEqual(result["top_tools"], [{"tool_name": "skill_view", "calls": 2, "total_kb": kb}])
+        self.assertEqual(result["leaks"]["skill_view_calls"], 2)
+        self.assertEqual(result["leaks"]["skill_view_kb"], kb)
+        self.assertEqual(result["top_skills"], [{"skill": "legacy", "calls": 2, "total_kb": kb}])
 
     def _seed_state_db(self) -> None:
         db = sqlite3.connect(self.home / "state.db")

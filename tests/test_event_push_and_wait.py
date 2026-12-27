@@ -30,6 +30,88 @@ import hermes_sidecar  # noqa: E402
 from test_gateway_bridge import MockCanonicalGateway  # noqa: E402
 
 
+class TestAgentApiShim(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+        self.exe = self.root / "language server.exe"
+        self.exe.touch()
+        self.shim = self.root / "agentapi.BaT"
+        self.event = {"event_id": "e", "target_conversation_id": "target",
+                      "title": "Ready", "body": "first\r\nsecond\rthird\nlast"}
+
+    def deliver(self, binary: pathlib.Path) -> list[str]:
+        store = mock.Mock()
+        store.list_pending_push_events.return_value = [self.event]
+        sidecar = hermes_sidecar.HermesEventSidecar(job_store=store, agentapi_bin=str(binary))
+        with mock.patch.object(hermes_sidecar, "os", wraps=hermes_sidecar.os) as platform, \
+                mock.patch.object(hermes_sidecar.subprocess, "run") as run:
+            platform.name = "nt"
+            run.return_value.returncode = 0
+            run.return_value.stderr = run.return_value.stdout = ""
+            self.assertEqual(sidecar.deliver_events_once()["pushed"], 1)
+            self.assertIs(run.call_args.kwargs["shell"], False)
+            return run.call_args.args[0]
+
+    def test_native_agentapi_delivery(self) -> None:
+        self.shim.write_text(f'@echo off\nrem shim\n:: comment\n\n"{self.exe}" agentapi %*\n', encoding="utf-8")
+        prompt = hermes_sidecar.format_agentapi_prompt(self.event)
+        self.assertIn("\n\nTitle: Ready", prompt)
+        self.assertEqual(self.deliver(self.shim), [str(self.exe), "agentapi", "send-message", "target", prompt])
+        self.assertEqual(self.deliver(self.exe), [str(self.exe), "send-message", "target", prompt])
+
+    def test_cmd_size_boundary(self) -> None:
+        shim = self.shim.with_suffix(".CMD")
+        data = f'@ECHO OFF\r\nREM shim\r\n"{self.exe}" agentapi --opt=a:b@c %*\r\n'.encode("utf-8-sig")
+        shim.write_bytes(data.ljust(4096))
+        self.assertEqual(self.deliver(shim), [str(self.exe), "agentapi", "--opt=a:b@c", "send-message",
+                                              "target", hermes_sidecar.format_agentapi_prompt(self.event)])
+        shim.write_bytes(data.ljust(4097))
+        self.assertEqual(self.deliver(shim)[0], str(shim))
+
+    def test_reject_unsafe_shims(self) -> None:
+        resolve = hermes_sidecar._resolve_agentapi_command
+        directory = self.root / "directory.cmd"
+        directory.mkdir()
+        self.assertEqual(resolve(str(directory), is_windows=True), ([str(directory)], True))
+        for name in ("not.txt", "bad&file.exe"):
+            (self.root / name).touch()
+        (self.root / "dir.exe").mkdir()
+        valid = f'"{self.exe}" agentapi %*'
+        for line in [f'"{self.root / name}" %*' for name in ("missing.exe", "not.txt", "bad&file.exe", "dir.exe")] + [
+            valid + "\necho unexpected", f'"{self.exe}" %VAR% %*', " " * 4096 + valid,
+        ]:
+            with self.subTest(line=line[:100]):
+                self.shim.write_text(line, encoding="utf-8")
+                self.assertEqual(resolve(str(self.shim), is_windows=True), ([str(self.shim)], True))
+        self.shim.write_text(valid, encoding="utf-8")
+        self.assertEqual(resolve(str(self.shim), is_windows=False), ([str(self.shim)], False))
+
+    def test_reject_symlinks(self) -> None:
+        self.shim.write_text(f'"{self.exe}" agentapi %*', encoding="utf-8")
+        lstat = hermes_sidecar.os.lstat
+        for link in (self.shim, self.exe):
+            def link_stat(path):
+                if path == str(link):
+                    return mock.Mock(st_mode=0o120777)
+                return lstat(path)
+
+            with mock.patch.object(hermes_sidecar.os, "lstat", side_effect=link_stat):
+                self.assertEqual(hermes_sidecar._resolve_agentapi_command(str(self.shim), is_windows=True),
+                                 ([str(self.shim)], True))
+
+    def test_unknown_agentapi_delivery(self) -> None:
+        self.event.pop("target_conversation_id")
+        for ext in (".bat", ".CMD"):
+            shim = self.shim.with_suffix(ext)
+            shim.write_text(f'"{self.exe}" agentapi & echo %*', encoding="utf-8")
+            *cmd, prompt = self.deliver(shim)
+            self.assertEqual(cmd, [str(shim), "new-conversation"])
+            self.assertNotRegex(prompt, r"[\r\n]")
+            self.assertRegex(prompt, r"Title: Ready.*first.*second.*third.*last")
+
+
 class TestStage1WaitForJob(unittest.TestCase):
     def test_wait_for_job_wakes_immediately_on_push_and_clears_lease(self) -> None:
         async def _run() -> None:
