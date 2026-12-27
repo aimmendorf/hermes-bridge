@@ -18,9 +18,9 @@ Every coding prompt sent to `hermes_dispatch(workdir=..., prompt=...)` MUST cont
 - **Observable Acceptance Criteria:** Exact commands (e.g., pytest targets, linters, validators) and expected exit/pass counts.
 - **Review Instruction:**
   - Routine: `reviewer` (context-blind, no builder rationale).
-  - Milestone/security/state-machine (when `agy:Claude` healthy): `reviewer_claude` or `reviewer_opus`.
-  - Depleted paid non-Codex pools — dedicated zero-quota critics:
-    - **Public OSS repos ONLY (`public_brief`, zero GPU):** `reviewer_free_qwen` (primary, Groq Qwen3.8-27B) or `reviewer_free_kilo` (backup, Kilo free).
+  - Milestone/security/state-machine (when Claude/cross-family pool is available): `reviewer_claude` or `reviewer_opus`.
+  - Depleted paid non-Codex pools (when configured in `teammates.yaml`):
+    - **Public OSS repos ONLY (`public_brief`, zero GPU):** `reviewer_free_qwen` (primary) or `reviewer_free_kilo` (backup).
     - **Private repos (explicit GPU OK ONLY):** `reviewer_local` (`bifrost-local` `qwen9-64k`).
     - **Same-family fallback:** `teammates_recommend(capability="review_blind", ..., allow_same_family_fallback=True)` with the **Adversarial Debt & Deletion Checklist** (hunt duplicate helpers, dead branches, unrequested flags/wrappers, file bloat; omit builder rationale).
 - **Guardrails:** Remind Hermes: no `git push`, no PR/comment posting, no reading secrets, temp `HERMES_HOME` + `HERMES_KANBAN_HOME` for tests.
@@ -28,7 +28,7 @@ Every coding prompt sent to `hermes_dispatch(workdir=..., prompt=...)` MUST cont
 ## 2. Execution & Relay
 1. Call `hermes_dispatch` with explicit `workdir` (reuse one persistent Hermes session per project when active) and a deterministic `idempotency_key`.
 2. Wait via `hermes_wait_job(job_id)` — do not poll in tight loops.
-3. If Hermes pauses with `awaiting_input`, relay the exact prompt to Alex; send `hermes_reply` ONLY after explicit user confirmation.
+3. If Hermes pauses with `awaiting_input`, relay the exact prompt to the user; send `hermes_reply` ONLY after explicit user confirmation.
 
 ## 3. Receipt Verification (Read-Only)
 Before accepting a workorder as done, verify directly:
