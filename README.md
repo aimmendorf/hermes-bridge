@@ -18,13 +18,14 @@ A cross-platform MCP bridge for **Hermes Agent** — packaged as a native **Goog
 - **MCP Standards (`ToolAnnotations` & Read-Only Resources)**
   - All 24 tools declare inline MCP `ToolAnnotations` with explicit booleans for `readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint` (SDK fields `read_only_hint`, `destructive_hint`, `idempotent_hint`, `open_world_hint`) and a single-line description.
   - Exposes 6 read-only MCP Resources: `hermes://context/soul`, `hermes://context/memory`, `hermes://context/user`, `hermes://runtime/status`, and `hermes://runtime/efficiency`, alongside the `ui://hermes/app.html` MCP App.
-- **Interactive 6-Tab GUI (`ui/app.html` + `scripts/hermes_web.py`)**
+- **Interactive 7-Tab GUI (`ui/app.html` + `scripts/hermes_web.py`)**
   - Rendered natively inside Antigravity via `@modelcontextprotocol/ext-apps` or over loopback token-auth HTTP for Codex / Claude Code:
     - **Memory & Soul** — View/edit `MEMORY.md` (2,200-char cap), `USER.md` (1,375-char cap), and `SOUL.md` with live character-budget meters, duplicate-entry hints, and one-click *Attach to Chat*.
     - **Sessions** — Read-only SQLite FTS5 full-text search across `state.db` transcripts with optional tool-call toggle (`include_tools`).
     - **Skills** — Browse, filter (custom/bundled/category), inspect, and attach Hermes `SKILL.md` playbooks.
     - **Kanban & Cron** — Read-only multi-board view across default `kanban.db` and `kanban/boards/*/kanban.db`, `projects.db`, and `cron/jobs.json`.
     - **Runtime & Jobs** — Live Gateway health, enriched ProviderRouter quotas & GPU `llama-swap` status, dispatched jobs with explicit Approve/Deny/Reply & Cancel controls, and `hermes-teammates` / `work/` hygiene.
+    - **Efficiency** — Review token usage, cache hit rates, teammate waste, and weekly quota pace.
     - **Backup / Import** — Inspect and import `.zip`, `.tar.gz`, or copied Hermes folders, upload smaller archives directly (up to 25 MiB), export sanitized `.zip` backups, and switch data directories.
 - **Secret-Safe Portable Backups (`scripts/hermes_backup.py`)**
   - Uses a strict **allowlist + secret blocklist** on both export and import.
@@ -63,7 +64,7 @@ A cross-platform MCP bridge for **Hermes Agent** — packaged as a native **Goog
 │   ├── package_plugin.py            # Builds clean distributable plugin .zip (and optional backup .zip)
 │   └── session_start_hook.py        # Antigravity, Codex & Claude Code SessionStart hook
 ├── skills/hermes-memory/SKILL.md    # Agent guidance for all hermes_hub tools & bidirectional push
-├── ui/app.html                      # Single-file 6-tab MCP App dashboard
+├── ui/app.html                      # Single-file 7-tab MCP App dashboard
 └── tests/
     ├── test_backup_and_core.py
     ├── test_codex_and_web.py
@@ -119,7 +120,7 @@ Enable **Hermes Agent** under **Customizations → Plugins** in Antigravity (res
 
 | Tool | Purpose |
 | :--- | :--- |
-| `hermes_dashboard` | Open/refresh the interactive 6-tab GUI (`memory`, `sessions`, `skills`, `boards`, `runtime`, `backup`) |
+| `hermes_dashboard` | Open/refresh the interactive 7-tab GUI (`memory`, `sessions`, `skills`, `boards`, `runtime`, `efficiency`, `backup`) |
 | `hermes_get_context` | Read `SOUL.md`, `USER.md`, `MEMORY.md`, char budgets, and duplicate hints |
 | `hermes_switch_profile` | Switch active profile and immediately resync synced rule files |
 | `hermes_update_memory` | Add/replace/remove/set entries in `memory`, `user`, or `soul` with cap, lock, and backup enforcement |

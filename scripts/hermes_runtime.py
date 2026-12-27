@@ -10,12 +10,20 @@ Replaces ad-hoc shell/Python ledger probes with a structured, secret-free MCP ca
 
 from __future__ import annotations
 
+import importlib.abc
+import importlib.util
 import json
+import logging
 import os
 import pathlib
+import re
 import sqlite3
+import stat
+import sys
 import time
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+from statistics import median
 from typing import Any
 
 import hermes_core
@@ -39,6 +47,174 @@ def _connect_sqlite_ro(path: pathlib.Path) -> sqlite3.Connection:
     conn = sqlite3.connect(uri, uri=True, timeout=2.0)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _unlinked(path: pathlib.Path, root: pathlib.Path) -> bool:
+    """Check from the trusted root down, not OS aliases above it."""
+    if path.as_posix().startswith('//') or '..' in path.parts or not path.is_relative_to(root):
+        return False
+    part = root
+    for component in ('', *path.relative_to(root).parts):
+        part = part / component
+        if part.is_symlink() or getattr(part.lstat(), 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return False
+    return True
+
+
+def _bounded_source(path: pathlib.Path, root: pathlib.Path) -> bytes:
+    limit = 1024 * 1024
+    if not _unlinked(path, root) or not path.is_file() or path.stat().st_nlink != 1:
+        raise ValueError('unsafe file')
+    with path.open('rb') as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError('oversized file')
+    return data
+
+
+class _RouterSources(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    """Private flat package: allow relative imports, never run registration or read/write pyc."""
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.name = f'_runtime_router_{id(self):x}'
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == self.name or fullname.startswith(self.name + '.'):
+            return importlib.util.spec_from_loader(fullname, self, is_package=fullname == self.name)
+        return None
+
+    def exec_module(self, module):
+        if module.__name__ == self.name:
+            return
+        leaf = module.__name__[len(self.name) + 1:]
+        if not leaf.isidentifier() or leaf == '__init__':
+            raise ImportError(leaf)
+        path = self.directory / (leaf + '.py')
+        module.__file__ = str(path)
+        exec(compile(_bounded_source(path, self.directory), str(path), 'exec', dont_inherit=True), vars(module))
+
+    @contextmanager
+    def load(self):
+        sys.meta_path.insert(0, self)
+        try:
+            yield tuple(importlib.import_module(f'{self.name}.{leaf}') for leaf in
+                        ('teammates_config', 'capability_router', 'quota_snapshot'))
+        finally:
+            sys.meta_path.remove(self)
+            for key in tuple(sys.modules):
+                if key == self.name or key.startswith(self.name + '.'):
+                    sys.modules.pop(key, None)
+
+
+def _roster_path(home, yaml):
+    config = home / 'config.yaml'
+    default = home / 'teammates.yaml'
+    if not config.exists():
+        return default
+    # Traverse nodes, never construct settings or resolve tags from the profile config.
+    node = yaml.compose(_bounded_source(config, home), Loader=yaml.SafeLoader)
+    for field in ('plugins', 'entries', 'hermes-teammates', 'settings', 'roster_file'):
+        if not isinstance(node, yaml.MappingNode):
+            return default
+        node = next((v for k, v in node.value if k.value == field), None)
+    if not isinstance(node, yaml.ScalarNode) or node.tag != 'tag:yaml.org,2002:str' or not node.value.strip():
+        return default
+    path = home / node.value.strip()
+    parts = path.relative_to(home).parts
+    if path.suffix.lower() not in ('.yaml', '.yml') or any(
+        part.startswith('.') or ':' in part or re.search('auth|secret|credential|config|token|key', part, re.I)
+        for part in parts
+    ):
+        raise ValueError('unsafe roster')
+    return path
+
+
+def _router_metrics(home):
+    db = home / 'plugin-data' / 'hermes-teammates' / 'data.db'
+    groups = {}
+    try:
+        if not db.is_file() or not _unlinked(db, home):
+            return {}
+        with closing(_connect_sqlite_ro(db)) as conn:
+            rows = conn.execute("""SELECT teammate, coalesce(requested_route, provider), model, status, tokens_total
+                FROM runs WHERE created_at >= 0 AND status IN ('succeeded','failed','interrupted')
+                ORDER BY rowid DESC LIMIT 10000""")
+            for name, route, model, status, tokens in rows:
+                stats = groups.setdefault((name, route, model), dict(total=0, succeeded=0, receipts=[]))
+                stats['total'] += 1
+                if status == 'succeeded':
+                    stats['succeeded'] += 1
+                    if type(tokens) is int and tokens > 0:
+                        stats['receipts'].append(tokens)
+    except (sqlite3.Error, OSError):
+        return {}
+    for stats in groups.values():
+        receipts = stats.pop('receipts')
+        stats['median_tokens'] = median(receipts) if receipts else None
+    return groups
+
+
+def _inspect_teammates_router(profile_dir: pathlib.Path, source_mode: str,
+                              snapshot_path: pathlib.Path | None = None, *, trusted_home=None) -> dict[str, Any]:
+    if source_mode != 'live':
+        return dict(available=False, reason='imported_mode')
+    try:
+        import yaml
+    except ImportError:
+        return dict(available=False, reason='yaml_unavailable')
+    reason = 'plugin_unavailable'
+    try:
+        plugin = profile_dir / 'plugins' / 'hermes-teammates'
+        if not _unlinked(plugin, trusted_home or profile_dir) or not plugin.is_dir():
+            return dict(available=False, reason=reason)
+        for leaf in ('teammates_config.py', 'capability_router.py', 'quota_snapshot.py'):
+            if not _unlinked(plugin / leaf, plugin) or not (plugin / leaf).is_file():
+                return dict(available=False, reason=reason)
+        reason = 'roster_unavailable'
+        path = _roster_path(profile_dir, yaml)
+        data = _bounded_source(path, profile_dir)
+        # Prevent recursive or exponentially expanded YAML merge keys.
+        if any(isinstance(token, yaml.tokens.AliasToken) for token in yaml.scan(data)):
+            return dict(available=False, reason='unsupported_roster_alias')
+        raw = yaml.safe_load(data)
+        if not isinstance(raw, dict) or not isinstance(raw.get('teammates'), dict):
+            return dict(available=False, reason='invalid_roster')
+        reason = 'router_unavailable'
+        with _RouterSources(plugin).load() as (config, router, quota):
+            # Parser diagnostics can contain raw user input; never log or forward them.
+            config.logger = logging.Logger(config.__name__, level=logging.CRITICAL + 1)
+            parsed = config.parse({'teammates': raw['teammates']})
+            errors = ['Invalid roster setting' for _ in parsed.get('global_config_errors', [])]
+            if raw.keys() - {'teammates'}:
+                errors.append('Unknown roster field')
+                parsed['global_config_errors'] = errors
+            invalid = parsed.get('invalid_teammates', {})
+            roles = set(parsed['teammates'])
+            warnings = {}
+            for i, name in enumerate(invalid, 1):
+                if not isinstance(name, str) or not re.fullmatch(r'[\w.-]{1,100}', name):
+                    name = f'Invalid name #{i}'
+                warnings[name] = ['Invalid role']
+            metrics = _router_metrics(profile_dir)
+            snapshot_file = _safe_snapshot_path(snapshot_path)
+            snapshot = None
+            if snapshot_file and snapshot_file.stat().st_size <= _MAX_SNAPSHOT_BYTES:
+                snapshot = quota.read_snapshot(snapshot_file)
+            now = datetime.now(timezone.utc)
+            recommendations = {}
+            for cap in config.CAPABILITIES:
+                result = router.recommend(parsed, snapshot, metrics, now=now, capability=cap)
+                top = result.get('recommended') or {}
+                row = {key: top.get(key) for key in ('teammate', 'route', 'model', 'score', 'quota_unknown')}
+                row['excluded_count'] = len(result.get('excluded', []))
+                recommendations[cap] = row
+            return dict(available=True, roster_path=path.name, role_count=len(roles.union(invalid)),
+                        valid_count=len(roles.difference(invalid)), global_config_errors=errors,
+                        invalid_teammates=warnings, recommendations=recommendations)
+    except Exception:
+        # Missing/incompatible optional plugin or malformed YAML must not break Runtime.
+        return dict(available=False, reason=reason)
 
 
 def _inspect_teammates_db(profile_dir: pathlib.Path, limit: int) -> dict[str, Any]:
@@ -172,12 +348,26 @@ def _inspect_work_dir(profile_dir: pathlib.Path, live_runs: int) -> dict[str, An
 
 
 def _default_provider_router_snapshot_path() -> pathlib.Path | None:
-    override = os.environ.get("PROVIDER_ROUTER_SNAPSHOT", "").strip()
+    override = (os.environ.get('PROVIDER_ROUTER_LATEST_SNAPSHOT') or os.environ.get('PROVIDER_ROUTER_SNAPSHOT', '')).strip()
     if override:
         return pathlib.Path(override).expanduser()
     local_app = os.environ.get("LOCALAPPDATA", "").strip()
     if local_app:
         return pathlib.Path(local_app) / "ProviderRouter" / "latest-snapshot.json"
+    return None
+
+
+def _safe_snapshot_path(path: pathlib.Path | None) -> pathlib.Path | None:
+    path = path or _default_provider_router_snapshot_path()
+    if not path or path.suffix.lower() != '.json' or path.name.startswith('.') or ':' in path.name:
+        return None
+    if re.search('auth|secret|credential|config|token|key', path.name, re.I):
+        return None
+    try:
+        if _unlinked(path, path.parent) and path.is_file() and path.stat().st_nlink == 1:
+            return path
+    except OSError:
+        pass
     return None
 
 
@@ -210,11 +400,12 @@ def _seconds_until_iso(iso_ts: Any, now_dt: datetime) -> float | None:
 
 
 def _inspect_quota_snapshot(snapshot_path: pathlib.Path | None = None) -> dict[str, Any]:
-    path = snapshot_path or _default_provider_router_snapshot_path()
-    if path is None or not path.is_file():
+    path = _safe_snapshot_path(snapshot_path)
+    if path is None:
         return {"available": False}
     try:
-        raw = path.read_bytes()
+        with path.open('rb') as stream:
+            raw = stream.read(_MAX_SNAPSHOT_BYTES + 1)
         if len(raw) > _MAX_SNAPSHOT_BYTES:
             return {"available": False, "error": "snapshot_too_large"}
         data = json.loads(raw.decode("utf-8"))
@@ -481,8 +672,12 @@ def get_runtime_status(
 ) -> dict[str, Any]:
     """Collect read-only gateway health, teammates ledger, work/ hygiene, and quota status."""
     bounded_limit = max(1, min(100, int(limit)))
-    root_home = hermes_core.get_hermes_home(hermes_home, plugin_root)
-    resolved_profile, profile_dir = hermes_core.resolve_profile(profile or "default", root_home, plugin_root)
+    state = hermes_core.load_bridge_state(plugin_root)
+    root_home = pathlib.Path(hermes_home or state['hermes_home']).expanduser()
+    requested = (profile or '').strip() or 'default'
+    if requested in ('.', '..') or any(c in requested for c in '/\\:'):
+        raise ValueError('Invalid profile name')
+    resolved_profile, profile_dir = hermes_core.resolve_profile(requested, root_home, plugin_root)
 
     try:
         gw_raw = hermes_gateway_pipe.discover_gateway(root_home, resolved_profile, exchange_fn=exchange_fn)
@@ -495,6 +690,12 @@ def get_runtime_status(
     gateway["active_leases"] = _active_leases(profile_dir)
 
     teammates = _inspect_teammates_db(profile_dir, bounded_limit)
+    trusted_home = pathlib.Path(state['hermes_home']).expanduser()
+    if state.get('source_mode') == 'live' and root_home.absolute() != trusted_home.absolute():
+        teammates['router'] = dict(available=False, reason='home_override')
+    else:
+        teammates['router'] = _inspect_teammates_router(
+            profile_dir, state.get('source_mode'), snapshot_path, trusted_home=root_home)
     work = _inspect_work_dir(profile_dir, teammates.get("live_runs", 0))
     quotas = _inspect_quota_snapshot(snapshot_path)
     bridge_jobs: list[dict[str, Any]] = []

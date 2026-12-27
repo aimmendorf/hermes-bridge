@@ -19,7 +19,7 @@ Provide seamless, secret-safe access to a local **Hermes Agent** installation (o
 
 ## Preferred Tools (`hermes_hub` MCP Server)
 Prefer the `hermes_hub` MCP tools over shell commands (they enforce file locking, backups, character caps, read-only SQLite access, and OS-ACL gateway authentication):
-1. `hermes_dashboard(tab, profile, query)` — Opens the interactive 6-tab **Hermes** GUI (`memory`, `sessions`, `skills`, `boards`, `runtime`, `backup`).
+1. `hermes_dashboard(tab, profile, query)` — Opens the interactive 7-tab **Hermes** GUI (`memory`, `sessions`, `skills`, `boards`, `runtime`, `efficiency`, `backup`).
 2. `hermes_get_context(profile)` — Reads `SOUL.md`, `USER.md`, `MEMORY.md`, exact char budgets, and duplicate-entry hints.
 3. `hermes_switch_profile(profile)` — Switches the active profile and immediately resyncs synced rule files.
 4. `hermes_update_memory(target, action, content, index, match_text, profile)` — Adds, replaces, removes, or sets entries in `memory`, `user`, or `soul`. Enforces `\n§\n` separation, `.lock` files, pre-edit backups, and the 2,200 / 1,375 character budgets.

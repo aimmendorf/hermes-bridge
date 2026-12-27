@@ -4,7 +4,7 @@
   "version": "1.4.0",
   "repository": "https://github.com/aimmendorf/hermes-bridge",
   "homepage": "https://github.com/aimmendorf/hermes-bridge",
-  "description": "Cross-platform MCP bridge for Hermes Agent across Antigravity, Codex, and Claude Code (live install or imported backup on Windows/macOS/Linux): SOUL/MEMORY/USER sync, profile switching, state.db FTS5 session recall, multi-board Kanban/Cron inspection, skills curation, secret-safe backup import/export, interactive 6-tab GUI, MCP Resources, native background job waiting, and bidirectional sidecar event push.",
+  "description": "Cross-platform MCP bridge for Hermes Agent across Antigravity, Codex, and Claude Code (live install or imported backup on Windows/macOS/Linux): SOUL/MEMORY/USER sync, profile switching, state.db FTS5 session recall, multi-board Kanban/Cron inspection, skills curation, secret-safe backup import/export, interactive 7-tab GUI (memory, sessions, skills, boards, runtime, efficiency, backup), MCP Resources, native background job waiting, and bidirectional sidecar event push.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open the Hermes dashboard in the side pane",

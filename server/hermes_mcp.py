@@ -266,7 +266,7 @@ def hermes_resource_efficiency() -> str:
 @mcp.tool(
     name="hermes_dashboard",
     title="Hermes Agent Dashboard",
-    description="Open or refresh the interactive Hermes Agent GUI (Memory & Soul, state.db FTS5 sessions, skills library, Kanban/Cron boards, Runtime & Jobs, and Backup/Import).",
+    description="Open or refresh the interactive 7-tab Hermes Agent GUI (memory, sessions, skills, boards, runtime, efficiency, backup).",
     annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
     meta=DASHBOARD_META,
 )
@@ -769,6 +769,16 @@ def hermes_runtime_status(profile: str = "default", limit: int = 20) -> CallTool
             f"Teammates: total={tm.get('total_runs', 0)}, live={tm.get('live_runs', 0)} | work/ entries={wk.get('count', 0)}"
             + (" [ORPHAN WARNING]" if wk.get("orphan_warning") else ""),
         ]
+        router = tm.get("router") or {}
+        if router.get("available"):
+            roster = [f"Roster: {router.get('valid_count', 0)}/{router.get('role_count', 0)} valid"]
+            invalid = router.get("invalid_teammates") or {}
+            errors = router.get("global_config_errors") or []
+            if invalid:
+                roster.append("invalid: " + ", ".join(sorted(invalid)))
+            if errors:
+                roster.append("global errors: " + "; ".join(errors))
+            lines.append(" ".join(" | ".join(roster).splitlines()))
         work = gw.get("active_work") or {}
         count = work.get("count")
         lines[0] += f" | active_turns={count if count is not None else '?'}"
