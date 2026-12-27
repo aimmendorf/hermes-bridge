@@ -531,7 +531,7 @@ container holding the app. Specify either width or maxWidth, and either height o
       <div class="panel-head">
         <div>
           <h3>Gateway & Provider Quotas</h3>
-          <div class="sub">${gw.online?`${Z(gw.api_origin||"")} \xB7 state=${Z(gw.state||"?")}`:Z(gw.error||"Local Hermes Gateway not reachable")}${q.available&&q.age_seconds!=null?` \xB7 snapshot ${q.age_seconds}s ago`:""}</div>
+          <div class="sub">${gw.online?`${Z(gw.api_origin||"")} \xB7 state=${Z(gw.state||"?")}`:Z(gw.error||"Local Hermes Gateway not reachable")} \xB7 active_turns=${Z(String(gw.active_work?.count??"?"))}${q.available&&q.age_seconds!=null?` \xB7 snapshot ${q.age_seconds}s ago`:""}</div>
         </div>
         <div class="btn-row">
           ${gwBadge}

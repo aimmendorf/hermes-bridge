@@ -1,7 +1,7 @@
 """Read-only runtime status inspector for Hermes Gateway, hermes-teammates, and quotas.
 
 Replaces ad-hoc shell/Python ledger probes with a structured, secret-free MCP call:
-- Live gateway health via local OS-ACL control pipe (`identify` + `status`).
+- Live gateway health and turns via local OS-ACL control pipe (`identify`, `status`, `active-work`).
 - Strictly read-only (`?mode=ro`) `hermes-teammates/data.db` recent runs + role scorecard
   (never exposes internal `acp_session_id` or `scope_files_json`).
 - `hermes-teammates/work/` temp directory hygiene check.
@@ -361,6 +361,115 @@ def _summarize_gateway(info: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _gateway_pid_alive(pid: Any) -> bool:
+    if type(pid) is not int or not 0 < pid <= 0x7fffffff:
+        return False
+    if os.name == "nt":
+        # Windows os.kill(pid, 0) can terminate the process. Wait without signalling.
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return False
+        try:
+            return kernel.WaitForSingleObject(handle, 0) == 258  # WAIT_TIMEOUT
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _gateway_json(path: pathlib.Path) -> Any:
+    limit = 1024 * 1024
+    try:
+        if path.is_file():
+            with path.open("rb") as stream:
+                raw = stream.read(limit + 1)
+            if len(raw) <= limit:
+                return json.loads(raw)
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def _active_leases(home: pathlib.Path) -> dict[str, Any]:
+    data = _gateway_json(home / "runtime" / "active_sessions.json")
+    entries = data.get("entries") if isinstance(data, dict) else data
+    surfaces: dict[str, int] = {}
+    if isinstance(entries, list):
+        for entry in entries[:1024]:
+            surface = entry.get("surface") if isinstance(entry, dict) else None
+            if not isinstance(surface, str) or not 0 < len(surface) <= 64 or not surface.isprintable():
+                continue
+            if _gateway_pid_alive(entry.get("pid")):
+                surfaces[surface] = surfaces.get(surface, 0) + 1
+    return {"count": sum(surfaces.values()), "surfaces": surfaces}
+
+
+def _work_summary(data: dict[str, Any], source: str) -> dict[str, Any] | None:
+    agents = data.get("active_agents")
+    units = data.get("active_work")
+    if source == "state_file" and units is None:
+        # Outside draining, gateway_state may carry only the agent count.
+        units = []
+    if type(agents) is not int or not 0 <= agents <= 0x7fffffff or not isinstance(units, list):
+        return None
+    items = []
+    for unit in units:
+        if not isinstance(unit, dict):
+            continue
+        item = {}
+        for key in ("kind", "type", "session", "session_key", "session_id", "id", "job_id", "model", "profile"):
+            value = unit.get(key)
+            if isinstance(value, str) and value[:128].isprintable():
+                item[key] = value[:128]
+            elif key in ("id", "session_id") and type(value) is int and 0 <= value < 2**63:
+                item[key] = value
+        for key in ("elapsed_s", "elapsed_seconds", "pid"):
+            value = unit.get(key)
+            if type(value) in (int, float) and 0 <= value <= 0x7fffffff:
+                item[key] = value
+        if item:
+            items.append(item)
+    return {"count": max(agents, len(units)), "active_agents": agents, "items": items, "source": source}
+
+
+def _active_work(home: pathlib.Path, profile: str, online: bool, exchange_fn: Any) -> dict[str, Any]:
+    # Default observes the whole gateway, including unprofiled delegations.
+    params = None if profile == "default" else {"profile": profile}
+    if online:
+        try:
+            data = hermes_gateway_pipe.query_control(home, "active-work", params=params, exchange_fn=exchange_fn)
+            summary = _work_summary(data, "control_pipe")
+            if summary is not None:
+                return summary
+        except (hermes_gateway_pipe.GatewayControlError, RecursionError):
+            pass
+    if params is None:
+        state = _gateway_json(home / "gateway_state.json")
+        if isinstance(state, dict) and isinstance(state.get("updated_at"), str):
+            try:
+                updated = datetime.fromisoformat(state["updated_at"].replace("Z", "+00:00"))
+                age = (datetime.now(timezone.utc) - updated).total_seconds()
+                if 0 <= age <= 120 and _gateway_pid_alive(state.get("pid")):
+                    summary = _work_summary(state, "state_file")
+                    if summary is not None:
+                        return summary
+            except (ValueError, TypeError, OverflowError):
+                pass
+    return {"count": None, "active_agents": None, "items": [], "source": "unavailable"}
+
+
 def get_runtime_status(
     profile: str = "default",
     limit: int = 20,
@@ -380,6 +489,10 @@ def get_runtime_status(
         gateway = _summarize_gateway(gw_raw)
     except hermes_gateway_pipe.GatewayControlError as exc:
         gateway = {"online": False, "error_code": exc.code, "error": str(exc)}
+
+    control_home = pathlib.Path(gw_raw["control_home"]) if gateway["online"] else root_home
+    gateway["active_work"] = _active_work(control_home, resolved_profile, gateway["online"], exchange_fn)
+    gateway["active_leases"] = _active_leases(profile_dir)
 
     teammates = _inspect_teammates_db(profile_dir, bounded_limit)
     work = _inspect_work_dir(profile_dir, teammates.get("live_runs", 0))

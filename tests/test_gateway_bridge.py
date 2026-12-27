@@ -876,6 +876,115 @@ class TestRuntimeStatusAndMcpRegistration(unittest.TestCase):
             self.assertNotIn("PRIVATE_SID_MUST_NOT_LEAK", raw_json)
             self.assertNotIn("scope_files_json", raw_json)
 
+    def _activity_status(self, home, result, profile="default", offline=False):
+        requests = []
+
+        def exchange(control_home, raw, timeout):
+            if offline or control_home != home.resolve():
+                raise FileNotFoundError("no pipe")
+            req = json.loads(raw)
+            if req["verb"] == "active-work":
+                requests.append(req)
+                if result is None:
+                    return b'{"ok":false,"error":"unsupported"}'
+                return json.dumps({"ok": True, "result": result}).encode()
+            return b'{"ok":true,"result":{}}'
+
+        status = hermes_runtime.get_runtime_status(
+            profile, hermes_home=home, plugin_root=home / "plugin",
+            snapshot_path=home / "missing.json", exchange_fn=exchange,
+        )
+        self.assertTrue(status["ok"])
+        self.assertEqual(len(requests), 0 if offline else 1)
+        if not offline:
+            if profile == "default":
+                self.assertNotIn("params", requests[0])
+            else:
+                self.assertEqual(requests[0]["params"], {"profile": profile})
+        return status
+
+    def test_runtime_active_work_and_leases(self) -> None:
+        import hermes_mcp
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            hermes_runtime, "_gateway_pid_alive", side_effect=lambda pid: pid == 42
+        ):
+            home = pathlib.Path(tmp)
+            leases = home / "runtime" / "active_sessions.json"
+            leases.parent.mkdir()
+            entries = [{"surface": s, "pid": 42} for s in ("desktop", "desktop", "tui")]
+            entries.append({"surface": "dead", "pid": 43})
+            leases.write_text(json.dumps({"entries": entries}), encoding="utf-8")
+            unit = {"kind": "chat", "session": "local-123", "elapsed_s": 98, "model": "model", "pid": 42}
+            alias = {"type": "delegation", "profile": "dev", "session_key": "key", "id": "d", "elapsed_seconds": 3}
+            status = self._activity_status(home, {"active_agents": 1, "active_work": [
+                dict(unit, prompt="PRIVATE", body="PRIVATE", secret="PRIVATE", extra="PRIVATE"),
+                dict(alias, model={"secret": "PRIVATE"}, session=["PRIVATE"]),
+            ]})
+            gw = status["gateway"]
+            self.assertEqual(gw["active_work"], {"source": "control_pipe", "count": 2,
+                                               "active_agents": 1, "items": [unit, alias]})
+            self.assertNotIn("PRIVATE", json.dumps(status))
+            self.assertEqual(gw["active_leases"], {"count": 3, "surfaces": {"desktop": 2, "tui": 1}})
+            with mock.patch.object(hermes_mcp.hermes_runtime, "get_runtime_status", return_value=status):
+                text = hermes_mcp.hermes_runtime_status().content[0].text
+                with mock.patch.object(hermes_mcp.hermes_core, "get_context", return_value={"initialized": True, "profile": "default"}):
+                    self.assertEqual(json.loads(hermes_mcp.hermes_resource_runtime_status())["gateway"], gw)
+            self.assertIn("active_turns=2", text)
+            self.assertIn("Active gateway turns: chat turn local-123 (1m38s, model)", text)
+            self.assertIn("desktop=2", text)
+            leases.write_text(json.dumps(entries), encoding="utf-8")
+            idle = self._activity_status(home, {"active_agents": 0, "active_work": []})["gateway"]
+            self.assertEqual(idle["active_work"]["count"], 0)
+            self.assertEqual(idle["active_leases"], gw["active_leases"])
+
+    def test_runtime_active_work_state_details_and_bounds(self) -> None:
+        import os
+        from datetime import datetime, timezone
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            state = home / "gateway_state.json"
+            data = {"updated_at": datetime.now(timezone.utc).isoformat(), "pid": os.getpid(), "active_agents": 1}
+            for units in (None, [{"kind": "chat", "prompt": "PRIVATE"}]):
+                state.write_text(json.dumps(dict(data, active_work=units)), encoding="utf-8")
+                work = self._activity_status(home, None)["gateway"]["active_work"]
+                self.assertEqual(work["count"], 1)
+                self.assertEqual(work["items"], [{"kind": "chat"}] if units else [])
+            state.write_bytes(b" " * (1024 * 1024) + json.dumps(data).encode())
+            self.assertEqual(self._activity_status(home, None)["gateway"]["active_work"]["source"], "unavailable")
+            units = [{"kind": "chat", "session": str(i)} for i in range(21)]
+            live = self._activity_status(home, {"active_agents": len(units), "active_work": units})
+            self.assertEqual(live["gateway"]["active_work"]["items"], units)
+
+    def test_runtime_active_work_fallback_and_profile_scope(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            hermes_runtime, "_gateway_pid_alive", side_effect=lambda pid: pid == 42
+        ):
+            home = pathlib.Path(tmp)
+            (home / "profiles" / "dev").mkdir(parents=True)
+            state = home / "gateway_state.json"
+            now = datetime.now(timezone.utc)
+            data = {"updated_at": now.isoformat(), "pid": 42, "active_agents": 4}
+            state.write_text(json.dumps(data), encoding="utf-8")
+            gw = self._activity_status(home, None)["gateway"]
+            self.assertEqual(gw["active_work"], {"source": "state_file", "count": 4, "active_agents": 4, "items": []})
+            self.assertEqual(gw["active_leases"]["count"], 0)
+            self.assertEqual(self._activity_status(home, None, offline=True)["gateway"]["active_work"], gw["active_work"])
+            scoped = self._activity_status(home, {"active_agents": 1, "active_work": []}, "dev")
+            self.assertEqual(scoped["gateway"]["active_work"]["count"], 1)
+            self.assertEqual(self._activity_status(home, None, "dev")["gateway"]["active_work"]["source"], "unavailable")
+            (home / "runtime").mkdir()
+            (home / "runtime" / "active_sessions.json").write_text("{", encoding="utf-8")
+            for invalid in (dict(data, pid=43), dict(data, updated_at=(now - timedelta(seconds=130)).isoformat())):
+                state.write_text(json.dumps(invalid), encoding="utf-8")
+                gw = self._activity_status(home, {})["gateway"]
+                self.assertEqual(gw["active_work"]["source"], "unavailable")
+                self.assertIsNone(gw["active_work"]["count"])
+                self.assertEqual(gw["active_leases"]["count"], 0)
+
     def test_mcp_server_registers_all_five_bridge_tools(self) -> None:
         import hermes_mcp
 

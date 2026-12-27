@@ -769,6 +769,32 @@ def hermes_runtime_status(profile: str = "default", limit: int = 20) -> CallTool
             f"Teammates: total={tm.get('total_runs', 0)}, live={tm.get('live_runs', 0)} | work/ entries={wk.get('count', 0)}"
             + (" [ORPHAN WARNING]" if wk.get("orphan_warning") else ""),
         ]
+        work = gw.get("active_work") or {}
+        count = work.get("count")
+        lines[0] += f" | active_turns={count if count is not None else '?'}"
+        if count:
+            turns = []
+            for item in work.get("items", [])[:5]:
+                kind = item.get("kind") or item.get("type") or "turn"
+                if kind == "chat":
+                    kind = "chat turn"
+                session = next((item[k] for k in ("session", "session_key", "session_id", "id", "job_id") if k in item), "")
+                details = []
+                elapsed = item.get("elapsed_s", item.get("elapsed_seconds"))
+                if elapsed is not None:
+                    minutes, seconds = divmod(int(elapsed), 60)
+                    details.append(f"{minutes}m{seconds:02d}s" if minutes else f"{seconds}s")
+                if item.get("model"):
+                    details.append(item["model"])
+                suffix = f" ({', '.join(details)})" if details else ""
+                turns.append(f"{kind} {session}".rstrip() + suffix)
+            if count > len(turns):
+                turns.append(f"+{count - len(turns)} more" if turns else str(count))
+            lines.append("Active gateway turns: " + "; ".join(turns))
+        leases = gw.get("active_leases") or {}
+        if leases.get("count"):
+            breakdown = ", ".join(f"{k}={v}" for k, v in sorted(leases["surfaces"].items()))
+            lines.append(f"Active session leases: {leases['count']} ({breakdown})")
         lines.extend(_format_quota_lines(res.get("quotas") or {}))
         active_jobs = [
             j for j in (res.get("bridge_jobs") or []) if j.get("status") in ("queued", "running", "awaiting_input")
