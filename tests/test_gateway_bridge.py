@@ -1091,7 +1091,7 @@ class TestRuntimeStatusAndMcpRegistration(unittest.TestCase):
         txt = res.content[0].text
         self.assertIn("gemini-4-neon/medium", txt)
         self.assertIn("think=438", txt)
-        self.assertIn("openai-codex(weekly=55%)", txt)
+        self.assertIn("openai-codex(weekly=55% left)", txt)
         self.assertIn("llama_swap=idle", txt)
 
     def test_clip_tail_clean_preserves_line_boundaries(self) -> None:
@@ -1301,7 +1301,7 @@ class TestRuntimeStatusAndMcpRegistration(unittest.TestCase):
             lines = hermes_mcp._format_quota_lines(q)
             self.assertEqual(len(lines), 1)
             self.assertIn("openai-codex[weekly]", lines[0])
-            self.assertIn("eff 58%", lines[0])
+            self.assertIn("weekly=62% left (eff 58%) rst ", lines[0])
             self.assertIn("anthropic[cooldown", lines[0])
             self.assertIn("bifrost=online free-cloud=250/1h aliases=free-fast,free-structured", lines[0])
             self.assertIn("llama_swap=idle(0/13 loaded)", lines[0])

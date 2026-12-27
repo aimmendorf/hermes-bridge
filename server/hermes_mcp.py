@@ -127,10 +127,10 @@ def _format_quota_lines(quotas: dict[str, Any]) -> list[str]:
         for bn, bv in buckets.items():
             if not isinstance(bv, dict) or bv.get("remaining_pct") is None:
                 continue
-            rem_s = f"{bn}={_fmt_pct(bv['remaining_pct'])}"
+            rem_s = f"{bn}={_fmt_pct(bv['remaining_pct'])} left"
             eff = bv.get("effective_pct")
             if eff is not None and round(float(eff), 1) != round(float(bv["remaining_pct"]), 1):
-                rem_s += f"(eff {_fmt_pct(eff)})"
+                rem_s += f" (eff {_fmt_pct(eff)})"
             if bv.get("reset_in"):
                 rem_s += f" rst {bv['reset_in']}"
             bstrs.append(rem_s)

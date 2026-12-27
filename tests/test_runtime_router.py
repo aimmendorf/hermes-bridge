@@ -163,12 +163,14 @@ def recommend(config, snapshot, metrics, *, now, capability):
         gateway = dict(active_work=dict(count=1, items=[item]), active_leases=dict(count=2, surfaces={'cli':2}))
         router = dict(available=True, valid_count=1, role_count=2, invalid_teammates={'broken':['error']},
                       global_config_errors=['warning'], recommendations={'edit':dict(teammate='winner', score=0)})
-        data = dict(runtime=dict(gateway=gateway, teammates=dict(router=router)))
+        weekly = dict(remaining_pct=85, reset_in='6d12h')
+        quotas = dict(available=True, paid={'openai-codex': dict(buckets=dict(weekly=weekly))})
+        data = dict(runtime=dict(gateway=gateway, teammates=dict(router=router), quotas=quotas))
         js += 'console.log(renderRuntime(' + json.dumps(data) + '));console.log(renderRuntime({runtime:{}}));'
         js += 'console.log(renderEfficiency({}));})();'
         result = subprocess.run(['node', '-'], input=js, capture_output=True, encoding='utf-8', timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr[-1200:])
         for label in ('active_turns=1', 'leases=2', 'cli:2', 'chat', 'sess-', '&lt;model&gt;', '0s',
-                      'broken', 'warning', 'winner', '1/2'):
+                      'broken', 'warning', 'winner', '1/2', 'weekly=85% left (6d12h)'):
             self.assertIn(label, result.stdout)
         self.assertNotIn(item['session_id'], result.stdout)
