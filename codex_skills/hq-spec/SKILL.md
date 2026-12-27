@@ -5,9 +5,10 @@ description: Read-only Phase 0 architecture and spec workflow for Codex Engineer
 
 # HQ Phase 0 Spec (Read-Only)
 
-Run in read-only mode (`-p hq-plan` / `xhigh` for complex design; `medium`/`high` for small changes). **Do not edit repo files.**
+Run in read-only mode (`-p hq-plan` / `xhigh` for complex architecture or concurrency design; `medium`/`high` for small scoped specs). **Do not edit repo files.**
 
 ## Steps
+0. **Match reasoning effort to scope:** Use built-in `match-settings-to-the-task` (`codex_settings__list` → `codex_settings__update`) to bump effort to `xhigh` ONLY for complex architecture/concurrency specs (keep `medium` for small single-file specs); if unavailable, emit a 1-line nudge (`[Effort nudge: bump to xhigh / -p hq-plan for architecture spec]`).
 1. **Check live context first:** Call `hermes_runtime_status(profile="default", limit=5)` if relevant to quota/runtime state, and inspect only the files directly touched by the change.
 2. **Inventory Reuse & Deletion Candidates FIRST:** Before designing anything new, list:
    - Existing helpers, data structures, and tests that already cover part of the behavior.

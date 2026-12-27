@@ -7,6 +7,9 @@ description: Scheduled subtraction, duplication, and technical-debt audit for Co
 
 Use under `-p hq-audit` (`high` effort) for deep audits or `-p hq` (`medium`) to dispatch a scheduled cleanup pass. **Zero new features allowed.**
 
+## 0. Match Effort to Audit Depth
+Use built-in `match-settings-to-the-task` (`codex_settings__list` → `codex_settings__update`) to set `high` for deep security/state-machine/milestone audits or `medium` for routine deslop sweeps (never `xhigh`), and step back down to `medium` afterward; if unavailable, emit a 1-line `[Effort nudge: ...]` banner.
+
 ## 1. Read-Only Debt Triage (Codex HQ)
 Inspect recent commits / working tree (`git log -n 5 --stat`, `git diff --stat`, file lengths of recently touched modules) and check the **Adversarial Debt & Deletion Checklist**:
 1. **Duplicate helpers / copy-paste logic** across touched files or sibling modules.

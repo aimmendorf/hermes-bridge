@@ -7,6 +7,9 @@ description: Dispatch bounded coding, build, test, and review workorders from Co
 
 Use under `-p hq` (`medium` effort, read-only). **Codex HQ owns specs, verification, and commit/deploy gates; Hermes owns code edits, builds, tests, and teammate reviews.**
 
+## 0. Step Down Reasoning Effort First
+Before drafting or dispatching a workorder, check current effort via built-in `match-settings-to-the-task` (`codex_settings__list`). If set to `xhigh` (or higher), immediately propose/apply `medium` via `codex_settings__update` (or emit `[Effort nudge: drop from xhigh to medium / -p hq before dispatch]` if unavailable).
+
 ## 1. Pre-Flight Workorder Template (Mandatory)
 Every coding prompt sent to `hermes_dispatch(workdir=..., prompt=...)` MUST contain:
 - **Objective:** Single, tight scope (1 change per workorder).
