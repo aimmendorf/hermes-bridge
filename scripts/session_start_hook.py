@@ -47,7 +47,7 @@ def main(argv: list[str] | None = None) -> int:
                 + "; ".join(warnings)
                 + ". Consider consolidating duplicate entries via hermes_update_memory."
             )
-            if args.claude_code:
+            if args.claude_code or args.codex:
                 payload = {
                     "hookSpecificOutput": {
                         "hookEventName": "SessionStart",

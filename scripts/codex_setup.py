@@ -3,7 +3,7 @@
 Safely configures:
 1. ~/.codex/config.toml   -> [mcp_servers.hermes_hub]
 2. ~/.codex/hooks.json    -> SessionStart hook running session_start_hook.py
-3. ~/.codex/skills/hermes-memory/SKILL.md
+3. ~/.codex/skills/       -> hermes-memory and bundled Codex skills
 4. bridge_state.json      -> codex_agents_md = ~/.codex/AGENTS.md (fenced sync)
 """
 
@@ -45,13 +45,14 @@ def upsert_codex_mcp_toml(
         f"command = {_toml_str(python_bin)}\n"
         f"args = [{_toml_str(mcp_script)}]\n"
         f"env = {{ PYTHONIOENCODING = \"utf-8\" }}\n"
+        f"tool_timeout_sec = 600\n"
     )
 
     section_re = re.compile(
         rf"(?ms)^\[mcp_servers\.{re.escape(server_name)}\]\n.*?(?=^\[|\Z)"
     )
     if section_re.search(existing):
-        updated = section_re.sub(block, existing, count=1)
+        updated = section_re.sub(lambda _: block, existing, count=1)
     else:
         sep = "" if (not existing or existing.endswith("\n\n")) else ("\n" if existing.endswith("\n") else "\n\n")
         updated = f"{existing}{sep}{block}"
@@ -69,27 +70,26 @@ def upsert_codex_hooks_json(
 ) -> dict[str, Any]:
     """Merge the Hermes SessionStart hook into ~/.codex/hooks.json without clobbering existing hooks."""
     hooks_json_path.parent.mkdir(parents=True, exist_ok=True)
-    data: dict[str, Any] = {}
-    if hooks_json_path.exists():
-        try:
-            loaded = json.loads(hooks_json_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data = loaded
-        except Exception:
-            data = {}
-
-    cmd = f'"{python_bin}" "{hook_script}"'
-    data["hermes-session-sync"] = {
-        "SessionStart": [
-            {
-                "type": "command",
-                "command": cmd,
-                "timeout": 10,
-            }
-        ]
-    }
-    rendered = json.dumps(data, indent=2) + "\n"
     existing = hooks_json_path.read_text(encoding="utf-8") if hooks_json_path.exists() else ""
+    data = json.loads(existing) if existing.strip() else {}
+    data.pop("hermes-session-sync", None)
+    groups = data.setdefault("hooks", {}).setdefault("SessionStart", [])
+    entry = {
+        "type": "command",
+        "command": f'"{python_bin}" "{hook_script}" --codex',
+        "timeout": 10,
+        "statusMessage": "Syncing Hermes memory & AGENTS.md...",
+    }
+    script = re.compile(r'''(?:^|[\\/\s"'])session_start_hook\.py(?=$|[\s"'])''')
+    found = False
+    for group in groups:
+        for hook in group.get("hooks", []):
+            if hook.get("type") == "command" and script.search(hook.get("command", "")):
+                hook.update(entry)
+                found = True
+    if not found:
+        groups.append({"matcher": "startup", "hooks": [entry]})
+    rendered = json.dumps(data, indent=2) + "\n"
     changed = rendered != existing
     if changed:
         hermes_core._atomic_write_text(hooks_json_path, rendered)
@@ -118,14 +118,14 @@ def configure_codex(
     toml_res = upsert_codex_mcp_toml(c_home / "config.toml", py, mcp_script)
     hooks_res = upsert_codex_hooks_json(c_home / "hooks.json", py, hook_script)
 
-    # Copy skill into ~/.codex/skills/hermes-memory/SKILL.md
-    src_skill = root / "skills" / "hermes-memory" / "SKILL.md"
-    dst_skill = c_home / "skills" / "hermes-memory" / "SKILL.md"
-    skill_copied = False
-    if src_skill.is_file():
-        dst_skill.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_skill, dst_skill)
-        skill_copied = True
+    memory = root / "skills" / "hermes-memory" / "SKILL.md"
+    synced_skills = []
+    for src in [memory, *sorted((root / "codex_skills").glob("*/SKILL.md"))]:
+        if src.is_file():
+            dst = c_home / "skills" / src.parent.name / "SKILL.md"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            synced_skills.append(str(dst))
 
     # Enable fenced AGENTS.md sync into ~/.codex/AGENTS.md
     agents_md = c_home / "AGENTS.md"
@@ -139,7 +139,8 @@ def configure_codex(
         "codex_home": str(c_home),
         "config_toml": toml_res,
         "hooks_json": hooks_res,
-        "skill_path": str(dst_skill) if skill_copied else "",
+        "skill_path": synced_skills[0] if memory.is_file() else "",
+        "synced_skills": synced_skills,
         "agents_sync": sync_res,
     }
 

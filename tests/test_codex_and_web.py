@@ -73,7 +73,15 @@ class TestCodexAndWebUI(unittest.TestCase):
             codex_home = tmp_p / ".codex"
             codex_home.mkdir()
             (codex_home / "config.toml").write_text('model = "gpt-5"\n\n[mcp_servers.other]\ncommand = "echo"\n', encoding="utf-8")
-            (codex_home / "hooks.json").write_text(json.dumps({"existing-hook": {"SessionEnd": []}}), encoding="utf-8")
+            names = ("hq-spec", "hq-dispatch", "hq-deslop-audit", "extra")
+            for name in names:
+                src = mock_plugin / "codex_skills" / name / "SKILL.md"
+                src.parent.mkdir(parents=True)
+                src.write_bytes(name.encode())
+            other = {"matcher": "startup", "hooks": [{"type": "command", "command": "echo hi"}]}
+            initial = {"existing-hook": True, "hermes-session-sync": {"SessionStart": []},
+                       "hooks": {"SessionStart": [other], "Stop": [other]}}
+            (codex_home / "hooks.json").write_text(json.dumps(initial), encoding="utf-8")
             (codex_home / "AGENTS.md").write_text("# Existing Codex Instructions\n", encoding="utf-8")
 
             res = codex_setup.configure_codex(
@@ -87,13 +95,26 @@ class TestCodexAndWebUI(unittest.TestCase):
             self.assertIn('model = "gpt-5"', toml_txt)
             self.assertIn("[mcp_servers.other]", toml_txt)
             self.assertIn("[mcp_servers.hermes_hub]", toml_txt)
+            self.assertIn("tool_timeout_sec = 600", toml_txt)
             self.assertIn("/opt/hermes/.venv/bin/python", toml_txt)
 
             hooks_obj = json.loads((codex_home / "hooks.json").read_text(encoding="utf-8"))
-            self.assertIn("existing-hook", hooks_obj)
-            self.assertIn("hermes-session-sync", hooks_obj)
+            script = mock_plugin.resolve() / "scripts" / "session_start_hook.py"
+            entry = {"type": "command", "command": f'"/opt/hermes/.venv/bin/python" "{script}" --codex',
+                     "timeout": 10, "statusMessage": "Syncing Hermes memory & AGENTS.md..."}
+            del initial["hermes-session-sync"]
+            initial["hooks"]["SessionStart"].append({"matcher": "startup", "hooks": [entry]})
+            self.assertEqual(hooks_obj, initial)
+            again = codex_setup.configure_codex(mock_plugin, codex_home, "/opt/hermes/.venv/bin/python")
+            self.assertFalse(again["hooks_json"]["changed"])
+            self.assertFalse(again["config_toml"]["changed"])
 
             self.assertTrue((codex_home / "skills" / "hermes-memory" / "SKILL.md").is_file())
+            self.assertEqual(res["skill_path"], str(codex_home / "skills/hermes-memory/SKILL.md"))
+            expected = [codex_home / "skills" / name / "SKILL.md" for name in names]
+            self.assertCountEqual(res["synced_skills"], [res["skill_path"], *map(str, expected)])
+            for path in expected:
+                self.assertEqual(path.read_bytes(), path.parent.name.encode())
             agents_txt = (codex_home / "AGENTS.md").read_text(encoding="utf-8")
             self.assertIn("# Existing Codex Instructions", agents_txt)
             self.assertIn("<!-- HERMES-SYNC:START -->", agents_txt)
@@ -111,6 +132,22 @@ class TestCodexAndWebUI(unittest.TestCase):
             ctx = hermes_core.get_context(plugin_root=mock_plugin)
             self.assertEqual(ctx["soul"]["content"], "# Test Soul")
             self.assertFalse(hermes_core.sync_agents_rule(plugin_root=mock_plugin)["changed"])
+
+    def test_codex_updates_existing_command_in_place(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "hooks.json"
+            sibling = {"type": "command", "command": "python my_session_start_hook.py"}
+            old = {"type": "command", "command": r'python "C:\old dir\session_start_hook.py"'}
+            group = {"matcher": "startup", "hooks": [sibling, old]}
+            path.write_text(json.dumps({"hooks": {"SessionStart": [group]}}), encoding="utf-8")
+            args = (path, "new python", "/new/session_start_hook.py")
+            self.assertTrue(codex_setup.upsert_codex_hooks_json(*args)["changed"])
+            groups = json.loads(path.read_text(encoding="utf-8"))["hooks"]["SessionStart"]
+            self.assertEqual(len(groups), 1)
+            first, second = groups[0]["hooks"]
+            self.assertEqual(first, sibling)
+            self.assertEqual(second["command"], '"new python" "/new/session_start_hook.py" --codex')
+            self.assertFalse(codex_setup.upsert_codex_hooks_json(*args)["changed"])
 
     def test_loopback_web_server_auth_and_tool_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -285,20 +322,19 @@ class TestCodexAndWebUI(unittest.TestCase):
             with self.assertRaises(ValueError):
                 claude_setup.upsert_claude_mcp_json(bad_json, "/bin/py", "/srv/mcp.py")
 
-    def test_session_start_hook_claude_code_output_schema(self) -> None:
+    def test_session_start_hook_claude_code_and_codex_output_schema(self) -> None:
         import io
         from unittest import mock
 
-        buf = io.StringIO()
         fake_sync = {"profile": "default", "memory_pct": 97.5, "user_pct": 50.0}
-        with mock.patch.object(hermes_core, "sync_agents_rule", return_value=fake_sync), mock.patch.object(
-            sys, "stdout", buf
-        ), mock.patch.object(sys, "stdin", io.StringIO("")):
-            rc = session_start_hook.main(["--claude-code"])
-        self.assertEqual(rc, 0)
-        parsed = json.loads(buf.getvalue())
-        self.assertEqual(parsed["hookSpecificOutput"]["hookEventName"], "SessionStart")
-        self.assertIn("97.5%", parsed["hookSpecificOutput"]["additionalContext"])
+        for flag in ("--claude-code", "--codex"):
+            with self.subTest(flag=flag), mock.patch.object(hermes_core, "sync_agents_rule", return_value=fake_sync), \
+                    mock.patch.object(sys, "stdout", io.StringIO()) as buf, mock.patch.object(sys, "stdin", io.StringIO()):
+                self.assertEqual(session_start_hook.main([flag]), 0)
+                parsed = json.loads(buf.getvalue())
+                self.assertEqual(set(parsed), {"hookSpecificOutput"})
+                self.assertEqual(parsed["hookSpecificOutput"]["hookEventName"], "SessionStart")
+                self.assertIn("97.5%", parsed["hookSpecificOutput"]["additionalContext"])
 
 
 if __name__ == "__main__":
